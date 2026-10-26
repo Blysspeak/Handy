@@ -385,6 +385,13 @@ impl LiveState {
             },
             "run": inner.run,
             "journal": inner.journal_dir.display().to_string(),
+            // The directory exists from the start; channel files appear with
+            // the first record, so the panel can tell an empty run.
+            "journalEmpty": !LiveChannel::ALL.iter().any(|channel| {
+                std::fs::metadata(inner.journal_dir.join(channel.file_name()))
+                    .map(|meta| meta.len() > 0)
+                    .unwrap_or(false)
+            }),
             "startedAt": inner.started_at,
             "error": Self::error_of(&inner),
             "tracks": tracks,
@@ -1229,6 +1236,39 @@ mod tests {
         assert_eq!(guard.owner(), Some(Mode::Dictation));
         // Nothing was spawned: the run slot is still empty.
         assert_eq!(manager.status()["state"], "off");
+    }
+
+    #[test]
+    fn status_names_the_run_journal_and_whether_it_has_records() {
+        let root = std::env::temp_dir().join(format!("diktor-live-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let journal = Mutex::new(LiveJournal::open(&root, "7-8").unwrap());
+        let directory = lock(&journal).directory().to_path_buf();
+        let sink = SystemTarget {
+            target: "sink".into(),
+            serial: None,
+            node: "sink".into(),
+        };
+        let target = LiveTarget {
+            session_id: "s".into(),
+            name: "n".into(),
+            name_source: crate::live::target::NameSource::User,
+            cwd: "/".into(),
+            status: "idle".into(),
+            pid: 1,
+            updated_at: 0,
+            socket: "/run/x.sock".into(),
+            user_named: true,
+        };
+        let state = LiveState::new(target, sink, directory.clone(), "7-8".into());
+        let status = state.status_json();
+        assert_eq!(status["journal"], directory.display().to_string());
+        // Opening the run creates the directory; the channel files appear
+        // only with the first record.
+        assert_eq!(status["journalEmpty"], true);
+        append_segment(&journal, LiveChannel::Mic, "привет", &state).unwrap();
+        assert_eq!(state.status_json()["journalEmpty"], false);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

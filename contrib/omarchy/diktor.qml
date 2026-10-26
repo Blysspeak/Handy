@@ -80,6 +80,11 @@ Item {
   property var liveDelivery: null
   property var liveTarget: null
   property string liveError: ""
+  // The current run's journal, as `live status --json` reports it; the panel
+  // never builds that path itself.
+  property string liveJournal: ""
+  property bool liveJournalEmpty: true
+  property bool liveCopied: false
   property bool liveBusy: false
   property string liveHint: ""
   property string liveMic: ""
@@ -152,6 +157,8 @@ Item {
   // Every process the panel started dies with it.
   function cancelPanel() {
     pickingDictationTarget = false
+    liveCopied = false
+    if (liveMenu.opened) liveMenu.close()
     for (var i = 0; i < children.length; i++) {
       var child = children[i]
       if (child && child.command !== undefined && child.running) child.running = false
@@ -204,6 +211,8 @@ Item {
     liveDelivery = data.delivery && typeof data.delivery === "object" ? data.delivery : null
     liveTarget = data.target && data.target.name ? data.target : null
     liveError = String(data.error || "")
+    liveJournal = state === "off" ? "" : String(data.journal || "")
+    liveJournalEmpty = state !== "off" && data.journalEmpty === true
     if (state === "off") {
       liveTracks = []
       liveDelivery = null
@@ -211,6 +220,18 @@ Item {
       liveError = ""
       liveHint = ""
     }
+  }
+
+  // `live copy` puts the undelivered tail on the clipboard; nothing is read
+  // back, so exit 0 is the confirmation.
+  function copyLive() {
+    if (liveCopyProc.running) return
+    liveCopyProc.running = true
+  }
+
+  function openJournal() {
+    if (liveJournal === "" || openJournalProc.running) return
+    openJournalProc.running = true
   }
 
   function liveCall(args) {
@@ -369,6 +390,13 @@ Item {
     return liveDelivery ? String(liveDelivery.error || "") : ""
   }
 
+  readonly property bool liveCopyBlocked: !liveActive || liveJournalEmpty
+  function copyBlockedReason() {
+    if (!liveActive) return "live не идёт"
+    if (liveJournalEmpty) return "в журнале пока нет текста"
+    return ""
+  }
+
   onPanelOpenChanged: {
     if (panelOpen) loadPanel()
     else cancelPanel()
@@ -387,6 +415,13 @@ Item {
   }
 
   onDictationModeChanged: if (dictationMode !== "session") pickingDictationTarget = false
+
+  // The menu belongs to the running live view; nothing keeps it open after
+  // the run ends or the panel closes.
+  onLiveActiveChanged: if (!liveActive) {
+    liveCopied = false
+    if (liveMenu.opened) liveMenu.close()
+  }
 
   FileView {
     id: stateFile
@@ -618,6 +653,34 @@ Item {
       }
     }
     stderr: StdioCollector { waitForEnd: true }
+  }
+  // `live copy` and `xdg-open` say nothing on success: exit 0 is the result.
+  Process {
+    id: liveCopyProc
+    command: [root.diktor, "live", "copy"]
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (String(text).trim()) root.panelError = String(text).trim()
+    }
+    onExited: function(code) {
+      if (code !== 0) return
+      root.liveCopied = true
+      liveCopiedTimer.restart()
+    }
+  }
+  Timer {
+    id: liveCopiedTimer
+    interval: 1600
+    onTriggered: root.liveCopied = false
+  }
+  Process {
+    id: openJournalProc
+    command: ["xdg-open", root.liveJournal]
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (String(text).trim()) root.panelError = String(text).trim()
+    }
   }
   // Status every second, and only while the panel shows a running live run.
   Timer {
@@ -1135,12 +1198,76 @@ Item {
             }
           }
 
-          Button {
+          // The mock's footer: stop takes the width, the ghost ellipsis sits
+          // beside it and opens the secondary menu under itself.
+          RowLayout {
             Layout.fillWidth: true
-            text: root.liveBusy ? "Останавливаю…" : "Остановить live"
-            bordered: true
-            enabled: !root.liveBusy
-            onClicked: root.stopLive()
+            spacing: Style.space(6)
+
+            Button {
+              Layout.fillWidth: true
+              text: root.liveBusy ? "Останавливаю…" : "Остановить live"
+              bordered: true
+              enabled: !root.liveBusy
+              onClicked: root.stopLive()
+            }
+
+            Button {
+              id: liveMoreButton
+              text: "…"
+              bordered: true
+              tooltipText: "Ещё"
+              onClicked: liveMenu.opened ? liveMenu.close() : liveMenu.open()
+
+              Popup {
+                id: liveMenu
+                x: liveMoreButton.width - width
+                y: liveMoreButton.height + Style.space(2)
+                width: Style.space(230)
+                padding: Style.space(4)
+                focus: true
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+                background: Rectangle {
+                  color: Color.popups.background
+                  radius: Style.cornerRadius
+                  border.color: Color.popups.border
+                  border.width: Style.normalBorderWidth
+                }
+
+                contentItem: ColumnLayout {
+                  spacing: Style.space(1)
+
+                  Button {
+                    Layout.fillWidth: true
+                    leftAlign: true
+                    bordered: false
+                    text: root.liveCopied ? "✓ Скопировано" : "Копировать транскрипт"
+                    opacity: root.liveCopyBlocked ? 0.4 : 1
+                    tooltipText: root.copyBlockedReason()
+                    onClicked: {
+                      if (root.liveCopyBlocked) return
+                      root.copyLive()
+                      liveMenu.close()
+                    }
+                  }
+
+                  Button {
+                    Layout.fillWidth: true
+                    leftAlign: true
+                    bordered: false
+                    text: "Открыть журнал"
+                    opacity: root.liveJournal === "" ? 0.4 : 1
+                    tooltipText: root.liveJournal === "" ? "журнал ещё не создан" : ""
+                    onClicked: {
+                      if (root.liveJournal === "") return
+                      root.openJournal()
+                      liveMenu.close()
+                    }
+                  }
+                }
+              }
+            }
           }
         }
 
@@ -1202,11 +1329,11 @@ Item {
               font.pixelSize: Style.font.bodySmall
             }
             Button {
-              text: "Скопировать"
+              text: root.liveCopied ? "✓ Скопировано" : "Скопировать"
               bordered: true
               // The live tail, not the dictation journal: this row reports a
               // live delivery failure.
-              onClicked: root.call(["live", "copy"], false)
+              onClicked: root.copyLive()
             }
           }
           Text {
