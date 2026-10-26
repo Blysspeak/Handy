@@ -5,14 +5,17 @@
 // State comes from $XDG_RUNTIME_DIR/diktor/voice-state.json, which the diktor
 // daemon replaces atomically (src/voice_session/bar_state.rs):
 //   {state, tooltip, language, rescue: null | {id, count, title, reason, text, copy, close}}
-// The icon is only the live voice state. Left click toggles voice mode
-// (`diktor toggle`), right click copies text that was never inserted
-// (`diktor copy`), middle click opens the Diktor panel (`diktor panel`, which
-// flips $XDG_RUNTIME_DIR/diktor/panel). While `rescue` is set, a popup shows
-// that text with Copy / Close on the focused monitor's bar.
+// The icon is only the mode state: off, dictation (breathing) or live (two
+// dots). Left click opens the Diktor panel
+// (`diktor panel`, which flips $XDG_RUNTIME_DIR/diktor/panel), right click
+// copies text that was never inserted (`diktor copy`); middle click is unused.
+// While `rescue` is set, a popup shows that text with Copy / Close on the
+// focused monitor's bar.
 //
-// The panel reads everything through `diktor ... --json` and writes through
-// the same CLI; nothing runs while it is closed.
+// The panel reads everything through `diktor ... --json` (`live targets`,
+// `live sinks`, `live status`) and writes through the same CLI. Target, sink
+// and status processes run only while the panel is open; the dictation
+// binding is read from the Hyprland bindings file and shown as text only.
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
@@ -63,7 +66,32 @@ Item {
   property string panelError: ""
   property int editingPhrase: -1
 
-  implicitWidth: button.implicitWidth
+  // Live mode and dictation delivery. Loaded with the panel; `liveState` also
+  // drives the two dots on the icon. The sources are the panel's own choice
+  // until live starts (--mic / --sink); the dictation target is asked every
+  // run and is cleared when a run ends.
+  property var liveTargets: []
+  property var liveSinks: []
+  property var liveDevices: []
+  property string liveState: "off"
+  property var liveTracks: []
+  property var liveDelivery: null
+  property var liveTarget: null
+  property string liveError: ""
+  property bool liveBusy: false
+  property string liveHint: ""
+  property string liveMic: ""
+  property string liveSink: ""
+  property string dictationMode: "window"
+  property var dictationTarget: null
+  property bool pickingDictationTarget: false
+  property bool dictationWasRunning: false
+  property string hotkeyBinding: ""
+  property bool rescueCopied: false
+  readonly property bool liveActive: liveState !== "off"
+  readonly property bool dictationRunning: ["listening", "speech", "sending"].indexOf(voiceState) >= 0
+
+  implicitWidth: button.implicitWidth + (root.liveActive ? Style.space(10) : 0)
   implicitHeight: button.implicitHeight
 
   function apply(raw) {
@@ -72,13 +100,19 @@ Item {
     voiceState = String(data.state || "off")
     tooltip = String(data.tooltip || "")
     language = String(data.language || "")
-    rescue = data.rescue && data.rescue.text ? data.rescue : null
+    var next = data.rescue && data.rescue.text ? data.rescue : null
+    // A copy already made shows "Скопировано" until the next failure.
+    if (!next || !rescue || next.id !== rescue.id) rescueCopied = false
+    rescue = next
   }
 
   // Called by the bar's one-popup-at-a-time coordinator.
   function close() {
     if (rescue) hiddenRescueId = rescue.id
-    if (panelRequested) run(["panel", "close"])
+    if (panelRequested) {
+      cancelPanel()
+      run(["panel", "close"])
+    }
   }
 
   // Fire-and-forget CLI call through the bar (argv, no shell).
@@ -98,6 +132,23 @@ Item {
     glossaryProc.running = true
     missesProc.running = true
     loadPhrases()
+    refreshLive()
+  }
+
+  function refreshLive() {
+    targetsProc.running = true
+    sinksProc.running = true
+    devicesProc.running = true
+    liveStatusProc.running = true
+  }
+
+  // Every process the panel started dies with it.
+  function cancelPanel() {
+    pickingDictationTarget = false
+    for (var i = 0; i < children.length; i++) {
+      var child = children[i]
+      if (child && child.command !== undefined && child.running) child.running = false
+    }
   }
 
   function loadPhrases() {
@@ -112,7 +163,198 @@ Item {
     try { return JSON.parse(String(text || "").trim()) } catch (e) { return fallback }
   }
 
-  onPanelOpenChanged: if (panelOpen) loadPanel()
+  function asList(value) {
+    return Array.isArray(value) ? value : []
+  }
+
+  // `diktor devices` is plain text, one name per line, the default suffixed.
+  function parseDevices(text) {
+    var lines = String(text || "").split("\n")
+    var devices = []
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim()
+      if (line === "") continue
+      var isDefault = line.slice(-9) === "(default)"
+      if (isDefault) line = line.slice(0, -9).trim()
+      devices.push({ name: line, isDefault: isDefault })
+    }
+    return devices
+  }
+
+  function readHotkey(raw) {
+    var lines = String(raw || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf("diktor") >= 0 && lines[i].indexOf("toggle") >= 0) {
+        var match = lines[i].match(/bind\(\s*"([^"]+)"/)
+        if (match) {
+          hotkeyBinding = match[1]
+          return
+        }
+      }
+    }
+    hotkeyBinding = ""
+  }
+
+  function applyLive(data) {
+    if (!data || typeof data !== "object") return
+    var state = String(data.state || "off")
+    liveState = state
+    liveTracks = asList(data.tracks)
+    liveDelivery = data.delivery && typeof data.delivery === "object" ? data.delivery : null
+    liveTarget = data.target && data.target.name ? data.target : null
+    liveError = String(data.error || "")
+    if (state === "off") {
+      liveTracks = []
+      liveDelivery = null
+      liveTarget = null
+      liveError = ""
+      liveHint = ""
+    }
+  }
+
+  function liveCall(args) {
+    var proc = liveCallComponent.createObject(root, { command: [root.diktor].concat(args) })
+    proc.running = true
+  }
+
+  function startLive(target) {
+    if (!target || !target.sessionId || liveBusy) return
+    if (dictationRunning) {
+      liveHint = "недоступно, пока идёт диктовка"
+      return
+    }
+    liveHint = ""
+    pickingDictationTarget = false
+    liveBusy = true
+    var args = ["live", "start", "--to", String(target.sessionId)]
+    if (liveMic !== "") args = args.concat(["--mic", liveMic])
+    var sink = liveSink !== "" ? liveSink : defaultSinkNode()
+    if (sink !== "") args = args.concat(["--sink", sink])
+    args.push("--json")
+    liveCall(args)
+  }
+
+  function stopLive() {
+    if (liveBusy) return
+    // A status reply from before the stop must not revive the dots.
+    liveStatusProc.running = false
+    liveBusy = true
+    liveCall(["live", "stop", "--json"])
+  }
+
+  function pickTarget(target) {
+    if (pickingDictationTarget) {
+      dictationTarget = target
+      pickingDictationTarget = false
+    } else {
+      startLive(target)
+    }
+  }
+
+  function defaultSinkNode() {
+    var sinks = asList(liveSinks)
+    for (var i = 0; i < sinks.length; i++) {
+      if (sinks[i].isDefault) return String(sinks[i].nodeName || "")
+    }
+    return sinks.length ? String(sinks[0].nodeName || "") : ""
+  }
+
+  function defaultSinkLabel() {
+    var sinks = asList(liveSinks)
+    for (var i = 0; i < sinks.length; i++) {
+      if (sinks[i].isDefault) return String(sinks[i].description || sinks[i].nodeName || "")
+    }
+    return ""
+  }
+
+  function defaultMicName() {
+    var devices = asList(liveDevices)
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].isDefault) return String(devices[i].name || "")
+    }
+    return ""
+  }
+
+  function micOptions() {
+    var options = [{ value: "", label: "как в конфиге" + (defaultMicName() !== "" ? " · " + defaultMicName() : "") }]
+    var devices = asList(liveDevices)
+    for (var i = 0; i < devices.length; i++) {
+      options.push({
+        value: String(devices[i].name),
+        label: String(devices[i].name) + (devices[i].isDefault ? " · по умолчанию" : "")
+      })
+    }
+    return options
+  }
+
+  function sinkOptions() {
+    var options = [{ value: "", label: "по умолчанию" + (defaultSinkLabel() !== "" ? " · " + defaultSinkLabel() : "") }]
+    var sinks = asList(liveSinks)
+    for (var i = 0; i < sinks.length; i++) {
+      options.push({
+        value: String(sinks[i].nodeName),
+        label: String(sinks[i].description || sinks[i].nodeName) + " · " + String(sinks[i].nodeName)
+          + (sinks[i].isDefault ? " · по умолчанию" : "")
+      })
+    }
+    return options
+  }
+
+  function dictationSub() {
+    if (voiceState === "sending") return "отправляю…"
+    if (dictationRunning) return dictationMode === "session" ? "слушаю · уйдёт сообщением" : "слушаю · ещё раз — вставить"
+    if (voiceState === "error") return "ошибка · текст в журнале"
+    return "хоткей · " + (hotkeyBinding !== "" ? hotkeyBinding : "не найден")
+  }
+
+  function liveSub() {
+    if (liveState === "starting") return "подключаю…"
+    if (liveState === "degraded") return "одна дорожка потеряна"
+    if (liveState === "error") return "обе дорожки потеряны"
+    if (liveActive) return "слушаю созвон · две дорожки"
+    return "слушать созвон · две дорожки"
+  }
+
+  function trackLabel(track) {
+    return track.channel === "mic" ? "я" : "собеседник"
+  }
+
+  function trackHealth(track) {
+    if (track.health === "listening") return "слушаю"
+    if (track.health === "failed") return "потеряна"
+    return "старт…"
+  }
+
+  function trackTail(track) {
+    var text = String(track && track.last ? track.last : "").replace(/\s+/g, " ").trim()
+    return text.length > 110 ? "…" + text.slice(-110) : text
+  }
+
+  function targetStatus(sessionId) {
+    var targets = asList(liveTargets)
+    for (var i = 0; i < targets.length; i++) {
+      if (targets[i].sessionId === sessionId) return String(targets[i].status || "")
+    }
+    return ""
+  }
+
+  function deliveryError() {
+    return liveDelivery ? String(liveDelivery.error || "") : ""
+  }
+
+  onPanelOpenChanged: {
+    if (panelOpen) loadPanel()
+    else cancelPanel()
+  }
+
+  // The target is asked for every dictation run (spec, use case 8).
+  onVoiceStateChanged: {
+    var running = ["listening", "speech", "sending"].indexOf(voiceState) >= 0
+    if (dictationWasRunning && !running) dictationTarget = null
+    dictationWasRunning = running
+  }
+
+  onDictationModeChanged: if (dictationMode !== "session") pickingDictationTarget = false
 
   FileView {
     id: stateFile
@@ -138,6 +380,17 @@ Item {
       root.panelRequested = false
       retry.start()
     }
+  }
+
+  // The dictation binding is displayed, never edited: Hyprland owns this file.
+  FileView {
+    id: hyprBindings
+    path: Quickshell.env("HOME") + "/.config/hypr/bindings.lua"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.readHotkey(text())
+    onLoadFailed: root.hotkeyBinding = ""
   }
 
   // A missing file is never watched, and the bar usually starts before
@@ -173,6 +426,94 @@ Item {
     }
   }
 
+  Component {
+    id: liveCallComponent
+    Process {
+      stdout: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: {
+          var reply = root.parse(text, null)
+          if (reply && reply.state) root.applyLive(reply)
+        }
+      }
+      stderr: StdioCollector {
+        waitForEnd: true
+        onStreamFinished: if (String(text).trim()) root.panelError = String(text).trim()
+      }
+      onExited: {
+        root.liveBusy = false
+        destroy()
+      }
+    }
+  }
+
+  // One Claude session row: name (derived names carry `авто`), cwd as the
+  // second line, busy/idle on the right. Click starts live, or picks the
+  // dictation target while that picker is open.
+  Component {
+    id: targetRow
+    Item {
+      required property var modelData
+      Layout.fillWidth: true
+      implicitHeight: line.implicitHeight
+
+      RowLayout {
+        id: line
+        width: parent.width
+        height: implicitHeight
+        spacing: Style.space(6)
+
+        ColumnLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(1)
+
+          RowLayout {
+            spacing: Style.space(3)
+            Text {
+              text: modelData.name
+              color: Color.popups.text
+              textFormat: Text.PlainText
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              visible: modelData.nameSource === "derived"
+              text: "авто"
+              color: Color.muted
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          Text {
+            Layout.fillWidth: true
+            text: modelData.cwd
+            color: Color.popups.text
+            opacity: 0.55
+            elide: Text.ElideMiddle
+            textFormat: Text.PlainText
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Text {
+          text: modelData.status
+          color: Color.popups.text
+          opacity: 0.7
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.pickTarget(modelData)
+      }
+    }
+  }
+
   Process {
     id: modelsProc
     command: [root.diktor, "model", "list", "--json"]
@@ -196,6 +537,47 @@ Item {
   Process {
     id: phrasesProc
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.phrases = root.parse(text, []) }
+  }
+  Process {
+    id: targetsProc
+    command: [root.diktor, "live", "targets", "--json"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.liveTargets = root.asList(root.parse(text, [])) }
+  }
+  Process {
+    id: sinksProc
+    command: [root.diktor, "live", "sinks", "--json"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.liveSinks = root.asList(root.parse(text, [])) }
+    // pw-dump / pactl noise is not a panel error.
+    stderr: StdioCollector { waitForEnd: true }
+  }
+  Process {
+    id: devicesProc
+    command: [root.diktor, "devices"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.liveDevices = root.parseDevices(text) }
+    // ALSA prints unknown-PCM lines even on success.
+    stderr: StdioCollector { waitForEnd: true }
+  }
+  Process {
+    id: liveStatusProc
+    command: [root.diktor, "live", "status", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var reply = root.parse(text, null)
+        // A dead daemon prints one text line and exits non-zero: live is off.
+        root.applyLive(reply && reply.state ? reply : { state: "off", tracks: [] })
+      }
+    }
+    stderr: StdioCollector { waitForEnd: true }
+  }
+  // Status every second, and only while the panel shows a running live run.
+  Timer {
+    id: livePoll
+    interval: 1000
+    repeat: true
+    running: root.panelOpen && root.liveActive
+    onTriggered: liveStatusProc.running = true
+    onRunningChanged: if (!running) liveStatusProc.running = false
   }
   Process {
     id: ttsProc
@@ -229,15 +611,39 @@ Item {
     anchors.fill: parent
     bar: root.bar
     text: "󰍬"
-    dimmed: root.voiceState === "off"
-    active: ["speech", "sending", "error"].indexOf(root.voiceState) >= 0
+    dimmed: root.voiceState === "off" && !root.liveActive
+    active: root.liveActive || ["speech", "sending", "error"].indexOf(root.voiceState) >= 0
     activeColor: root.voiceState === "error" ? Color.urgent : Color.accent
     tooltipText: (root.language ? "Diktor · " + root.language.toUpperCase() : "Diktor")
+      + (root.liveActive ? "\nLive: " + root.liveSub() : "")
       + (root.tooltip ? "\n" + root.tooltip : "")
     onPressed: function(b) {
       if (b === Qt.RightButton) root.run(["copy"])
-      else if (b === Qt.MiddleButton) root.run(["panel", "toggle"])
-      else if (b === Qt.LeftButton) root.run(["toggle"])
+      else if (b === Qt.LeftButton) root.run(["panel", "open"])
+    }
+  }
+
+  // Two dots beside the icon while live runs (mock case 4); the second is
+  // quieter, as in the approved mock.
+  Row {
+    visible: root.liveActive
+    anchors.right: button.right
+    anchors.rightMargin: Style.space(2)
+    anchors.verticalCenter: button.verticalCenter
+    spacing: Style.space(2)
+
+    Rectangle {
+      width: Style.space(3)
+      height: width
+      radius: width / 2
+      color: Color.accent
+    }
+    Rectangle {
+      width: Style.space(3)
+      height: width
+      radius: width / 2
+      color: Color.accent
+      opacity: 0.35
     }
   }
 
@@ -269,8 +675,8 @@ Item {
 
       Text {
         Layout.fillWidth: true
-        text: root.rescue ? root.rescue.title : ""
-        color: Color.urgent
+        text: root.rescueCopied ? "✓ Скопировано" : (root.rescue ? "⚠ " + root.rescue.title : "")
+        color: root.rescueCopied ? Color.accent : Color.urgent
         font.family: Style.font.family
         font.pixelSize: Style.font.title
         font.bold: true
@@ -278,6 +684,7 @@ Item {
 
       Text {
         Layout.fillWidth: true
+        visible: !root.rescueCopied
         text: root.rescue ? root.rescue.reason : ""
         color: Color.popups.text
         opacity: 0.7
@@ -290,6 +697,7 @@ Item {
         id: scroller
         Layout.fillWidth: true
         Layout.fillHeight: true
+        visible: !root.rescueCopied
         Layout.preferredHeight: Math.min(phrase.implicitHeight, Style.space(200))
         contentHeight: phrase.implicitHeight
         clip: true
@@ -315,6 +723,7 @@ Item {
           text: root.rescue ? root.rescue.close : ""
           bordered: true
           onClicked: {
+            root.rescueCopied = false
             root.close()
             root.run(["dismiss"])
           }
@@ -323,8 +732,9 @@ Item {
         Button {
           text: root.rescue ? root.rescue.copy : ""
           bordered: true
+          visible: !root.rescueCopied
           onClicked: {
-            root.close()
+            root.rescueCopied = true
             root.run(["copy"])
           }
         }
@@ -366,6 +776,465 @@ Item {
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
         }
+
+        // ---- Panel head: language, and LIVE while live runs (mock case 4)
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          Text {
+            Layout.fillWidth: true
+            text: "diktor"
+            color: Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.subtitle
+            font.bold: true
+          }
+          Text {
+            text: (root.language ? root.language.toUpperCase() : "DIKTOR") + (root.liveActive ? " · LIVE" : "")
+            color: Color.popups.text
+            opacity: 0.55
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
+
+        // ---- Mode: dictation delivery and live (mock cases 1-4)
+        PanelSectionHeader { text: "Режим" }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          opacity: root.liveActive ? 0.5 : 1
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(1)
+
+            Text {
+              text: "Диктовка"
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              Layout.fillWidth: true
+              text: root.liveActive
+                ? "недоступна — идёт live"
+                : (root.dictationMode === "session" && !root.dictationTarget
+                  ? "выберите сессию: без неё диктовка в сессию не стартует"
+                  : root.dictationSub())
+              color: Color.popups.text
+              opacity: 0.6
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Repeater {
+            model: [{ value: "window", label: "в окно" }, { value: "session", label: "в сессию" }]
+            Button {
+              required property var modelData
+              text: modelData.label
+              bordered: true
+              selected: root.dictationMode === modelData.value
+              enabled: !root.liveActive
+              onClicked: root.dictationMode = modelData.value
+            }
+          }
+        }
+
+        // The chosen dictation target, and the same session list as a picker.
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          visible: root.dictationMode === "session" && !root.liveActive
+
+          Text {
+            Layout.fillWidth: true
+            text: root.dictationTarget ? "→ " + root.dictationTarget.name : "→ сессия не выбрана"
+            color: Color.popups.text
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+          Text {
+            text: root.dictationTarget ? root.targetStatus(root.dictationTarget.sessionId) : ""
+            color: Color.popups.text
+            opacity: 0.55
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+          Button {
+            text: root.pickingDictationTarget ? "отмена" : "сменить"
+            bordered: true
+            onClicked: root.pickingDictationTarget = !root.pickingDictationTarget
+          }
+        }
+
+        Repeater {
+          model: root.pickingDictationTarget ? root.liveTargets : []
+          delegate: targetRow
+        }
+
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.pickingDictationTarget && root.liveTargets.length === 0
+          spacing: Style.space(2)
+
+          Text {
+            text: "Нет живых сессий Claude"
+            color: Color.popups.text
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+          Text {
+            Layout.fillWidth: true
+            text: "открой Claude Code в нужной папке и нажми «Обновить»"
+            color: Color.popups.text
+            opacity: 0.6
+            wrapMode: Text.Wrap
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+          Button {
+            text: "Обновить список"
+            bordered: true
+            onClicked: root.refreshLive()
+          }
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          opacity: root.dictationRunning ? 0.5 : 1
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(1)
+
+            Text {
+              text: "Live"
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              Layout.fillWidth: true
+              text: root.dictationRunning ? "недоступно, пока идёт диктовка" : root.liveSub()
+              color: Color.popups.text
+              opacity: 0.6
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Repeater {
+            model: [{ value: "off", label: "выкл" }, { value: "on", label: "вкл" }]
+            Button {
+              required property var modelData
+              text: modelData.label
+              bordered: true
+              selected: (modelData.value === "on") === root.liveActive
+              enabled: !root.dictationRunning && !root.liveBusy
+              onClicked: {
+                if (modelData.value === "on") {
+                  if (!root.liveActive) root.liveHint = "выберите сессию в списке ниже"
+                } else if (root.liveActive) {
+                  root.stopLive()
+                }
+              }
+            }
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.liveHint !== "" && !root.liveActive
+          text: root.liveHint
+          color: Color.popups.text
+          opacity: 0.6
+          wrapMode: Text.Wrap
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        // ---- Live running: two tracks, the bound target, stop (mock case 4)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.liveActive
+          spacing: Style.space(4)
+
+          Repeater {
+            model: root.liveTracks
+            ColumnLayout {
+              required property var modelData
+              Layout.fillWidth: true
+              spacing: Style.space(1)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+
+                Text {
+                  text: root.trackLabel(modelData)
+                    + (modelData.channel === "mic" && root.liveMic !== "" ? " · " + root.liveMic : "")
+                  color: Color.popups.text
+                  textFormat: Text.PlainText
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                }
+                Item { Layout.fillWidth: true }
+                Text {
+                  text: root.trackHealth(modelData)
+                    + (modelData.dropped > 0 ? " · пропущено " + modelData.dropped : "")
+                  color: modelData.health === "failed" ? Color.urgent : Color.popups.text
+                  opacity: modelData.health === "failed" ? 1 : 0.55
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.bodySmall
+                }
+              }
+
+              Text {
+                Layout.fillWidth: true
+                text: root.trackTail(modelData) || "…"
+                color: Color.popups.text
+                opacity: 0.55
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
+          Text {
+            Layout.fillWidth: true
+            visible: root.liveError !== ""
+            text: "⚠ " + root.liveError
+            color: Color.urgent
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            Layout.fillWidth: true
+            text: "наушники: с колонками дорожки слышат друг друга"
+            color: Color.popups.text
+            opacity: 0.7
+            wrapMode: Text.Wrap
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              text: root.liveTarget ? "→ " + root.liveTarget.name : "→ сессия"
+              color: Color.popups.text
+              elide: Text.ElideRight
+              textFormat: Text.PlainText
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+            Text {
+              text: root.liveTarget ? root.targetStatus(root.liveTarget.sessionId) : ""
+              color: Color.popups.text
+              opacity: 0.55
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Button {
+            Layout.fillWidth: true
+            text: root.liveBusy ? "Останавливаю…" : "Остановить live"
+            bordered: true
+            enabled: !root.liveBusy
+            onClicked: root.stopLive()
+          }
+        }
+
+        // ---- Live off: the session list, or the empty state (mock cases 1, 5)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: !root.liveActive && !root.pickingDictationTarget
+          spacing: Style.space(2)
+
+          Repeater {
+            model: root.liveTargets
+            delegate: targetRow
+          }
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            visible: root.liveTargets.length === 0
+            spacing: Style.space(2)
+
+            Text {
+              text: "Нет живых сессий Claude"
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              Layout.fillWidth: true
+              text: "открой Claude Code в нужной папке и нажми «Обновить»"
+              color: Color.popups.text
+              opacity: 0.6
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+            Button {
+              text: "Обновить список"
+              bordered: true
+              onClicked: root.refreshLive()
+            }
+          }
+        }
+
+        // ---- Delivery failure: the journal keeps the text (mock case 6)
+        ColumnLayout {
+          Layout.fillWidth: true
+          visible: root.deliveryError() !== ""
+          spacing: Style.space(2)
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(6)
+
+            Text {
+              Layout.fillWidth: true
+              text: "⚠ Не отправлено. Текст сохранён в журнале."
+              color: Color.urgent
+              wrapMode: Text.Wrap
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+            Button {
+              text: "Скопировать"
+              bordered: true
+              onClicked: root.call(["copy"], false)
+            }
+          }
+          Text {
+            Layout.fillWidth: true
+            text: root.deliveryError()
+            color: Color.urgent
+            opacity: 0.7
+            wrapMode: Text.Wrap
+            textFormat: Text.PlainText
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+
+        // ---- Live sources: chosen before start, refused while live runs
+        PanelSeparator { Layout.fillWidth: true }
+        PanelSectionHeader { text: "Источники live" }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.liveActive
+          text: "источники меняются только до старта live"
+          color: Color.popups.text
+          opacity: 0.7
+          wrapMode: Text.Wrap
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Dropdown {
+          Layout.fillWidth: true
+          label: "Микрофон"
+          options: root.micOptions()
+          value: root.liveMic
+          enabled: !root.liveActive
+          opacity: root.liveActive ? 0.5 : 1
+          onChanged: function(value) { root.liveMic = value }
+        }
+
+        Dropdown {
+          Layout.fillWidth: true
+          label: "Системный звук"
+          options: root.sinkOptions()
+          value: root.liveSink
+          enabled: !root.liveActive
+          opacity: root.liveActive ? 0.5 : 1
+          onChanged: function(value) { root.liveSink = value }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.liveSinks.length === 0
+          text: "нет доступных выходов PipeWire (pw-dump)"
+          color: Color.popups.text
+          opacity: 0.6
+          wrapMode: Text.Wrap
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        // ---- Hotkeys: display only, the file belongs to Hyprland (mock case 8)
+        PanelSeparator { Layout.fillWidth: true }
+        PanelSectionHeader { text: "Клавиши" }
+
+        RowLayout {
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(1)
+
+            Text {
+              text: "Диктовка"
+              color: Color.popups.text
+              font.family: Style.font.family
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              text: "нажал — говорю, нажал — стоп"
+              color: Color.popups.text
+              opacity: 0.6
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+          }
+
+          Text {
+            text: root.hotkeyBinding !== "" ? root.hotkeyBinding : "не найдено"
+            color: Color.popups.text
+            textFormat: Text.PlainText
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          text: "Живёт в Hyprland; диктор только показывает значение."
+          color: Color.popups.text
+          opacity: 0.5
+          wrapMode: Text.Wrap
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+
+        PanelSeparator { Layout.fillWidth: true }
 
         // ---- Recognition
         PanelSectionHeader { text: "Распознавание" }
