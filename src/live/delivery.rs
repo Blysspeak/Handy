@@ -9,6 +9,11 @@
 //! interval: if nothing new was said, nothing is sent
 //! (`../specs/live-mode.md`, use case 5).
 //!
+//! The stop's one final batch is the exception: it sends the whole pending tail
+//! regardless of `push_max_chars`, because a stop is the last chance and a tail
+//! left behind would need the owner to copy it by hand. The ceiling stays for
+//! the periodic pump and for `diktor live retry`.
+//!
 //! One connection per batch, newline-delimited JSON (`E-12`):
 //! `{"type":"auth","token":…}` then
 //! `{"type":"user","message":{"role":"user","content":…}}`. The content is a
@@ -285,7 +290,7 @@ impl Delivery {
         if !force && !self.gate.ready(now, chars) {
             return None;
         }
-        match self.attempt(now, speaking) {
+        match self.attempt(now, speaking, Some(self.push_max_chars)) {
             Ok(chars) => {
                 log::info!(
                     "Live delivery: {chars} chars to {}",
@@ -313,7 +318,7 @@ impl Delivery {
         if self.pending.is_empty() {
             anyhow::bail!("повторять нечего: после курсора нет текста");
         }
-        match self.attempt(now, speaking) {
+        match self.attempt(now, speaking, Some(self.push_max_chars)) {
             Ok(chars) => {
                 log::info!(
                     "Live retry delivered: {chars} chars to {}",
@@ -329,7 +334,9 @@ impl Delivery {
     }
 
     /// The owner's stop: exactly one last batch at the pending tail, even when
-    /// an earlier failure stopped automatic delivery. It is the same bound
+    /// an earlier failure stopped automatic delivery. It sends the whole tail
+    /// uncapped: a stop is the last chance, and `push_max_chars` would leave a
+    /// longer tail behind for the owner to copy by hand. It is the same bound
     /// socket and there is no retargeting. A failure leaves the journal and
     /// the cursor untouched, keeps the visible error, and schedules nothing
     /// else (`../specs/live-mode.md`, use case 5: "on an owner stop with a
@@ -350,7 +357,7 @@ impl Delivery {
         if self.pending.is_empty() {
             return None;
         }
-        Some(match self.attempt(now, speaking) {
+        Some(match self.attempt(now, speaking, None) {
             Ok(chars) => {
                 log::info!(
                     "Live final batch delivered: {chars} chars to {}",
@@ -366,10 +373,19 @@ impl Delivery {
     }
 
     /// Send the batch at the head of the pending tail to the bound session.
-    /// The caller decides whether a batch is due; this is the only place that
-    /// talks to the socket.
-    fn attempt(&mut self, now: Instant, speaking: bool) -> anyhow::Result<usize> {
-        let batch = batch_len(&self.pending, self.push_max_chars);
+    /// `limit` is the character ceiling of one batch; `None` sends every
+    /// pending record and is the stop's final attempt. The caller decides
+    /// whether a batch is due; this is the only place that talks to the socket.
+    fn attempt(
+        &mut self,
+        now: Instant,
+        speaking: bool,
+        limit: Option<usize>,
+    ) -> anyhow::Result<usize> {
+        let batch = match limit {
+            Some(limit) => batch_len(&self.pending, limit),
+            None => self.pending.len(),
+        };
         let chars: usize = self.pending[..batch]
             .iter()
             .filter_map(|record| record.text.as_deref())
@@ -942,6 +958,130 @@ diktor: proactive=invite. Speak only if a question is unanswered, a fact contrad
         let mut second = String::new();
         stream.read_to_string(&mut second).unwrap();
         assert!(second.contains("[я] короткая"), "{second}");
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn the_stop_sends_the_whole_tail_while_the_pump_stays_capped() {
+        let directory = fixture("final-uncapped");
+        let sessions = fixture("final-uncapped-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        let texts = [
+            "a".repeat(200),
+            "b".repeat(200),
+            "c".repeat(200),
+            "d".repeat(200),
+        ];
+        for text in &texts {
+            journal.append_text(LiveChannel::Mic, text).unwrap();
+        }
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let config = LiveConfig {
+            push_max_chars: 300,
+            ..LiveConfig::default()
+        };
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &config,
+            Arc::clone(&state),
+            Instant::now(),
+        );
+
+        // The periodic pump obeys the 300-character ceiling: one record only.
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut first = String::new();
+        stream.read_to_string(&mut first).unwrap();
+        assert!(first.contains(&format!("[я] {}", texts[0])), "{first}");
+        assert!(!first.contains("[я] bbbb"), "{first}");
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 1);
+
+        // The stop is the last chance: the remaining 600 characters go in one
+        // uncapped batch over one connection.
+        delivery.finish(Instant::now(), false).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut second = String::new();
+        stream.read_to_string(&mut second).unwrap();
+        for text in &texts[1..] {
+            assert!(second.contains(&format!("[я] {text}")), "{second}");
+        }
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 4);
+        // A second finish sends nothing: there is no second connection.
+        assert!(delivery.finish(Instant::now(), false).is_none());
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "");
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_failed_uncapped_stop_leaves_the_cursor_unchanged() {
+        let directory = fixture("final-uncapped-fail");
+        let sessions = fixture("final-uncapped-fail-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        let texts = ["a".repeat(200), "b".repeat(200), "c".repeat(200)];
+        for text in &texts {
+            journal.append_text(LiveChannel::Mic, text).unwrap();
+        }
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let config = LiveConfig {
+            push_max_chars: 300,
+            ..LiveConfig::default()
+        };
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &config,
+            Arc::clone(&state),
+            Instant::now(),
+        );
+
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut first = String::new();
+        stream.read_to_string(&mut first).unwrap();
+
+        // The session is gone before the owner stops.
+        drop(listener);
+        let _ = fs::remove_file(&socket);
+        let final_result = delivery.finish(Instant::now(), false).unwrap();
+        assert!(final_result.is_err(), "a dead session must fail visibly");
+
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 1, "a failed stop moved the cursor");
+        let records = journal::read_channel(&run_dir, LiveChannel::Mic).unwrap();
+        assert_eq!(records.len(), 3, "the journal must stay intact");
+        assert_eq!(
+            undelivered_text(&run_dir).unwrap(),
+            format!("{} {}", texts[1], texts[2])
+        );
         fs::remove_dir_all(directory).unwrap();
         fs::remove_dir_all(sessions).unwrap();
     }

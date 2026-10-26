@@ -59,7 +59,8 @@ pub struct LiveConfig {
     /// At least this many new characters accumulated since the last push.
     pub push_min_chars: usize,
     /// At most this many characters in one batch. A record is never split and
-    /// the first record is always taken, even when it is longer.
+    /// the first record is always taken, even when it is longer. The stop's
+    /// one final batch is exempt: it sends the whole pending tail.
     pub push_max_chars: usize,
     /// Segment cap for the system track. A music bed never leaves 300 ms of
     /// low energy, so system segments would otherwise always run to 60 s.
