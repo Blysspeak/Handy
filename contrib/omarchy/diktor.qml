@@ -13,10 +13,12 @@
 // focused monitor's bar.
 //
 // The panel reads everything through `diktor ... --json` (`live targets`,
-// `live sinks`, `live status`) and writes through the same CLI. Target, sink
-// and status processes run only while the panel is open; the dictation
-// binding is read from the Hyprland bindings file and shown as text only.
+// `live sinks`, `live status`, `hotkeys`) and writes through the same CLI.
+// Target, sink, status and hotkey processes run only while the panel is open;
+// the dictation binding comes from `diktor hotkeys --json` and is shown as
+// text only.
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Hyprland
@@ -86,7 +88,11 @@ Item {
   property var dictationTarget: null
   property bool pickingDictationTarget: false
   property bool dictationWasRunning: false
+  // The daemon's refusal or transport error for the last delivery attempt.
+  property string dictationHint: ""
   property string hotkeyBinding: ""
+  // The file `hotkeys --json` checked (or would check when nothing was found).
+  property string hotkeyFile: ""
   property bool rescueCopied: false
   readonly property bool liveActive: liveState !== "off"
   readonly property bool dictationRunning: ["listening", "speech", "sending"].indexOf(voiceState) >= 0
@@ -131,6 +137,7 @@ Item {
     voicesProc.running = true
     glossaryProc.running = true
     missesProc.running = true
+    hotkeysProc.running = true
     loadPhrases()
     refreshLive()
   }
@@ -181,18 +188,12 @@ Item {
     return devices
   }
 
-  function readHotkey(raw) {
-    var lines = String(raw || "").split("\n")
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].indexOf("diktor") >= 0 && lines[i].indexOf("toggle") >= 0) {
-        var match = lines[i].match(/bind\(\s*"([^"]+)"/)
-        if (match) {
-          hotkeyBinding = match[1]
-          return
-        }
-      }
-    }
-    hotkeyBinding = ""
+  // `diktor hotkeys --json`: {binding: string | null, file: string}. A null
+  // binding is the CLI's "not found", not an error.
+  function applyHotkeys(raw) {
+    var reply = parse(raw, null)
+    hotkeyBinding = reply && reply.binding ? String(reply.binding) : ""
+    hotkeyFile = reply && reply.file ? String(reply.file) : ""
   }
 
   function applyLive(data) {
@@ -242,10 +243,34 @@ Item {
     liveCall(["live", "stop", "--json"])
   }
 
+  // Where the next dictation run delivers. The daemon holds the choice for
+  // exactly one run, so the panel shows it only after the CLI accepted it.
+  function setDictationDelivery(mode, target) {
+    if (deliveryProc.running) return
+    dictationHint = ""
+    deliveryProc.pendingMode = mode
+    deliveryProc.pendingTarget = target && target.sessionId ? target : null
+    var args = ["dictation", "delivery", "--mode", mode]
+    if (deliveryProc.pendingTarget) args = args.concat(["--target", String(deliveryProc.pendingTarget.sessionId)])
+    deliveryProc.command = [root.diktor].concat(args)
+    deliveryProc.running = true
+  }
+
+  // Session mode without a target is refused with a visible reason; the
+  // picker opens so the refusal is actionable instead of silent.
+  function chooseDictationMode(mode) {
+    if (mode === "session" && !(dictationTarget && dictationTarget.sessionId)) {
+      pickingDictationTarget = true
+      setDictationDelivery("session", null)
+      return
+    }
+    pickingDictationTarget = false
+    setDictationDelivery(mode, mode === "session" ? dictationTarget : null)
+  }
+
   function pickTarget(target) {
     if (pickingDictationTarget) {
-      dictationTarget = target
-      pickingDictationTarget = false
+      setDictationDelivery("session", target)
     } else {
       startLive(target)
     }
@@ -325,9 +350,11 @@ Item {
     return "старт…"
   }
 
+  // The tail end matters, not the head: ElideLeft draws the only ellipsis,
+  // and this only bounds how much text the row carries.
   function trackTail(track) {
     var text = String(track && track.last ? track.last : "").replace(/\s+/g, " ").trim()
-    return text.length > 110 ? "…" + text.slice(-110) : text
+    return text.length > 110 ? text.slice(-110) : text
   }
 
   function targetStatus(sessionId) {
@@ -347,10 +374,15 @@ Item {
     else cancelPanel()
   }
 
-  // The target is asked for every dictation run (spec, use case 8).
+  // The target is asked for every dictation run (spec, use case 8): the run
+  // consumes the choice and nothing is remembered after it ends.
   onVoiceStateChanged: {
     var running = ["listening", "speech", "sending"].indexOf(voiceState) >= 0
-    if (dictationWasRunning && !running) dictationTarget = null
+    if (dictationWasRunning && !running) {
+      dictationMode = "window"
+      dictationTarget = null
+      dictationHint = ""
+    }
     dictationWasRunning = running
   }
 
@@ -380,17 +412,6 @@ Item {
       root.panelRequested = false
       retry.start()
     }
-  }
-
-  // The dictation binding is displayed, never edited: Hyprland owns this file.
-  FileView {
-    id: hyprBindings
-    path: Quickshell.env("HOME") + "/.config/hypr/bindings.lua"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.readHotkey(text())
-    onLoadFailed: root.hotkeyBinding = ""
   }
 
   // A missing file is never watched, and the bar usually starts before
@@ -533,6 +554,34 @@ Item {
     id: missesProc
     command: [root.diktor, "misses", "--json"]
     stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.misses = root.parse(text, []).slice(0, 6) }
+  }
+  Process {
+    id: hotkeysProc
+    command: [root.diktor, "hotkeys", "--json"]
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: root.applyHotkeys(text) }
+    stderr: StdioCollector { waitForEnd: true }
+  }
+  // The delivery choice for the next run: commit the panel state only when
+  // the daemon accepted it, and show its own refusal otherwise.
+  Process {
+    id: deliveryProc
+    property string pendingMode: "window"
+    property var pendingTarget: null
+    stdout: StdioCollector { waitForEnd: true }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: if (String(text).trim()) root.dictationHint = String(text).trim()
+    }
+    onExited: function(code) {
+      if (code !== 0) {
+        if (root.dictationHint === "") root.dictationHint = "не удалось выбрать доставку"
+        return
+      }
+      root.dictationMode = pendingMode
+      root.dictationTarget = pendingMode === "session" ? pendingTarget : null
+      root.dictationHint = ""
+      root.pickingDictationTarget = false
+    }
   }
   Process {
     id: phrasesProc
@@ -760,6 +809,23 @@ Item {
       contentHeight: sections.implicitHeight
       clip: true
       boundsBehavior: Flickable.StopAtBounds
+      // The panel is capped by the screen; the thin indicator appears only
+      // when the content is taller than the visible area.
+      ScrollBar.vertical: ScrollBar {
+        id: panelScrollBar
+        policy: ScrollBar.AsNeeded
+        width: Style.space(5)
+        padding: 0
+        background: null
+        // Above the rows: opaque controls would otherwise hide the handle.
+        z: 1
+        contentItem: Rectangle {
+          implicitWidth: Style.space(3)
+          radius: width / 2
+          color: Color.popups.text
+          opacity: panelScrollBar.pressed ? 0.7 : 0.4
+        }
+      }
 
       ColumnLayout {
         id: sections
@@ -841,17 +907,28 @@ Item {
               text: modelData.label
               bordered: true
               selected: root.dictationMode === modelData.value
-              enabled: !root.liveActive
-              onClicked: root.dictationMode = modelData.value
+              enabled: !root.liveActive && !root.dictationRunning
+              onClicked: root.chooseDictationMode(modelData.value)
             }
           }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.dictationHint !== ""
+          text: root.dictationHint
+          color: Color.urgent
+          wrapMode: Text.Wrap
+          textFormat: Text.PlainText
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
         }
 
         // The chosen dictation target, and the same session list as a picker.
         RowLayout {
           Layout.fillWidth: true
           spacing: Style.space(6)
-          visible: root.dictationMode === "session" && !root.liveActive
+          visible: (root.dictationMode === "session" || root.pickingDictationTarget) && !root.liveActive
 
           Text {
             Layout.fillWidth: true
@@ -1007,7 +1084,7 @@ Item {
                 text: root.trackTail(modelData) || "…"
                 color: Color.popups.text
                 opacity: 0.55
-                elide: Text.ElideRight
+                elide: Text.ElideLeft
                 textFormat: Text.PlainText
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
@@ -1127,7 +1204,9 @@ Item {
             Button {
               text: "Скопировать"
               bordered: true
-              onClicked: root.call(["copy"], false)
+              // The live tail, not the dictation journal: this row reports a
+              // live delivery failure.
+              onClicked: root.call(["live", "copy"], false)
             }
           }
           Text {
@@ -1142,10 +1221,8 @@ Item {
           }
         }
 
-        // ---- Live sources: chosen before start, refused while live runs
-        PanelSeparator { Layout.fillWidth: true }
-        PanelSectionHeader { text: "Источники live" }
-
+        // ---- Live sources: chosen before start; the line says why they are
+        // gone once live runs (mock case 4 shows no source controls then).
         Text {
           Layout.fillWidth: true
           visible: root.liveActive
@@ -1157,35 +1234,40 @@ Item {
           font.pixelSize: Style.font.bodySmall
         }
 
-        Dropdown {
+        ColumnLayout {
           Layout.fillWidth: true
-          label: "Микрофон"
-          options: root.micOptions()
-          value: root.liveMic
-          enabled: !root.liveActive
-          opacity: root.liveActive ? 0.5 : 1
-          onChanged: function(value) { root.liveMic = value }
-        }
+          visible: !root.liveActive
+          spacing: Style.space(8)
 
-        Dropdown {
-          Layout.fillWidth: true
-          label: "Системный звук"
-          options: root.sinkOptions()
-          value: root.liveSink
-          enabled: !root.liveActive
-          opacity: root.liveActive ? 0.5 : 1
-          onChanged: function(value) { root.liveSink = value }
-        }
+          PanelSeparator { Layout.fillWidth: true }
+          PanelSectionHeader { text: "Источники live" }
 
-        Text {
-          Layout.fillWidth: true
-          visible: root.liveSinks.length === 0
-          text: "нет доступных выходов PipeWire (pw-dump)"
-          color: Color.popups.text
-          opacity: 0.6
-          wrapMode: Text.Wrap
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
+          Dropdown {
+            Layout.fillWidth: true
+            label: "Микрофон"
+            options: root.micOptions()
+            value: root.liveMic
+            onChanged: function(value) { root.liveMic = value }
+          }
+
+          Dropdown {
+            Layout.fillWidth: true
+            label: "Системный звук"
+            options: root.sinkOptions()
+            value: root.liveSink
+            onChanged: function(value) { root.liveSink = value }
+          }
+
+          Text {
+            Layout.fillWidth: true
+            visible: root.liveSinks.length === 0
+            text: "нет доступных выходов PipeWire (pw-dump)"
+            color: Color.popups.text
+            opacity: 0.6
+            wrapMode: Text.Wrap
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
         }
 
         // ---- Hotkeys: display only, the file belongs to Hyprland (mock case 8)
@@ -1222,6 +1304,18 @@ Item {
             font.family: Style.font.family
             font.pixelSize: Style.font.bodySmall
           }
+        }
+
+        Text {
+          Layout.fillWidth: true
+          visible: root.hotkeyFile !== ""
+          text: "Источник: " + root.hotkeyFile
+          color: Color.popups.text
+          opacity: 0.45
+          elide: Text.ElideMiddle
+          textFormat: Text.PlainText
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
         }
 
         Text {
