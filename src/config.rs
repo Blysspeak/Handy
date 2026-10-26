@@ -63,6 +63,9 @@ pub struct LiveConfig {
     pub proactive: bool,
     /// Journal root; empty follows the XDG state directory.
     pub journal_dir: String,
+    /// Per-feed, per-segment and per-drop timing in the daemon log. Off by
+    /// default: the lines are far too many to keep in production.
+    pub live_debug: bool,
 }
 
 impl Default for LiveConfig {
@@ -75,6 +78,7 @@ impl Default for LiveConfig {
             push_min_chars: 40,
             proactive: true,
             journal_dir: String::new(),
+            live_debug: false,
         }
     }
 }
@@ -470,6 +474,7 @@ mod tests {
                 push_min_chars: 50,
                 proactive: false,
                 journal_dir: "/tmp/j".into(),
+                live_debug: false,
             }
         );
         // deny_unknown_fields reaches into the section; silence is no longer a

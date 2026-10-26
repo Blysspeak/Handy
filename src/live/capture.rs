@@ -41,23 +41,56 @@ pub const HEALTH_POLL: Duration = Duration::from_secs(2);
 /// Bounded hand-off between a capture callback and its model worker. The
 /// callback never blocks: when the worker falls behind, the oldest frame is
 /// dropped and counted, and the worker journals one `gap` for the backlog.
+///
+/// The bound is a number of **samples**, not frames: the microphone delivers
+/// 30 ms frames and the system track 10 ms ones, so an equal frame count gives
+/// the microphone three times the wall-clock headroom. Equal time is the fair
+/// bound.
+#[derive(Default)]
+struct QueueState {
+    frames: VecDeque<Vec<f32>>,
+    /// Samples across `frames`, maintained with them.
+    samples: usize,
+}
+
 pub struct FrameQueue {
-    frames: Mutex<VecDeque<Vec<f32>>>,
+    state: Mutex<QueueState>,
     ready: Condvar,
+    /// Total samples the queue may hold, across frames.
     capacity: usize,
     dropped: AtomicU64,
     closed: AtomicBool,
+    /// Log every drop with the queue depth, for `[live] live_debug`.
+    debug: AtomicBool,
+    /// When the queue was created and when its worker last took a frame; the
+    /// gap is what a drop is measured against.
+    born: Instant,
+    last_pop_ms: AtomicU64,
 }
 
 impl FrameQueue {
+    /// `capacity` is in samples (`seconds * SAMPLE_RATE`).
     pub fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
-            frames: Mutex::new(VecDeque::with_capacity(capacity)),
+            state: Mutex::new(QueueState::default()),
             ready: Condvar::new(),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            debug: AtomicBool::new(false),
+            born: Instant::now(),
+            last_pop_ms: AtomicU64::new(0),
         })
+    }
+
+    /// Turn on per-drop logging; `[live] live_debug` only.
+    pub fn set_debug(&self, debug: bool) {
+        self.debug.store(debug, Ordering::Relaxed);
+    }
+
+    /// Audio waiting for the worker right now, in milliseconds.
+    pub fn depth_ms(&self) -> usize {
+        lock(&self.state).samples * 1000 / SAMPLE_RATE
     }
 
     /// Copy one frame in. Full queue: drop the oldest audio, never block.
@@ -65,22 +98,41 @@ impl FrameQueue {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let mut frames = lock(&self.frames);
-        if frames.len() >= self.capacity {
-            frames.pop_front();
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let mut state = lock(&self.state);
+        while state.samples + frame.len() > self.capacity && !state.frames.is_empty() {
+            if let Some(old) = state.frames.pop_front() {
+                state.samples -= old.len();
+                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.debug.load(Ordering::Relaxed) {
+                    let now = self.born.elapsed().as_millis() as u64;
+                    let since = now.saturating_sub(self.last_pop_ms.load(Ordering::Relaxed));
+                    log::info!(
+                        "Live debug queue drop: #{} at depth {} ms/{} ms ({} samples), \
+                         {} ms since the last successful feed",
+                        dropped,
+                        state.samples * 1000 / SAMPLE_RATE,
+                        self.capacity * 1000 / SAMPLE_RATE,
+                        frame.len(),
+                        since
+                    );
+                }
+            }
         }
-        frames.push_back(frame.to_vec());
-        drop(frames);
+        state.samples += frame.len();
+        state.frames.push_back(frame.to_vec());
+        drop(state);
         self.ready.notify_one();
     }
 
     /// The next frame, waiting at most `timeout`; `None` on timeout or close.
     pub fn pop_timeout(&self, timeout: Duration) -> Option<Vec<f32>> {
         let deadline = Instant::now() + timeout;
-        let mut frames = lock(&self.frames);
+        let mut state = lock(&self.state);
         loop {
-            if let Some(frame) = frames.pop_front() {
+            if let Some(frame) = state.frames.pop_front() {
+                state.samples -= frame.len();
+                self.last_pop_ms
+                    .store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
                 return Some(frame);
             }
             if self.closed.load(Ordering::Acquire) {
@@ -92,15 +144,39 @@ impl FrameQueue {
             }
             let (guard, _) = self
                 .ready
-                .wait_timeout(frames, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(|poison| poison.into_inner());
-            frames = guard;
+            state = guard;
         }
+    }
+
+    /// Move every frame that is already waiting into `out`, stopping at
+    /// `limit` samples; returns how many frames were moved. One lock and no
+    /// wakeup per frame, which matters on a loaded host: a deep queue is
+    /// drained in one go instead of one scheduling round trip per frame.
+    pub fn drain_ready(&self, out: &mut Vec<f32>, limit: usize) -> usize {
+        let mut state = lock(&self.state);
+        let mut moved = 0;
+        while out.len() < limit {
+            let Some(frame) = state.frames.pop_front() else {
+                break;
+            };
+            state.samples -= frame.len();
+            out.extend_from_slice(&frame);
+            moved += 1;
+        }
+        if moved > 0 {
+            self.last_pop_ms
+                .store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        moved
     }
 
     /// Drop queued audio (after a warmup, so stale seconds are not transcribed).
     pub fn clear(&self) {
-        lock(&self.frames).clear();
+        *lock(&self.state) = QueueState::default();
+        self.last_pop_ms
+            .store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Wake waiters and refuse later pushes.
@@ -112,6 +188,11 @@ impl FrameQueue {
     /// Frames dropped because the consumer fell behind, since the run started.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Configured capacity, in milliseconds.
+    pub fn capacity_ms(&self) -> usize {
+        self.capacity * 1000 / SAMPLE_RATE
     }
 }
 
@@ -537,6 +618,35 @@ mod tests {
             frames += 1;
         });
         assert!(frames > 0);
+    }
+
+    #[test]
+    fn a_ready_queue_is_drained_in_one_call() {
+        let queue = FrameQueue::new(SAMPLE_RATE);
+        for value in 0..5 {
+            queue.push(&vec![value as f32; SAMPLE_RATE / 100]);
+        }
+        let mut out = Vec::new();
+        assert_eq!(queue.drain_ready(&mut out, SAMPLE_RATE / 100 * 3), 3);
+        assert_eq!(out.len(), SAMPLE_RATE / 100 * 3);
+        assert_eq!(queue.depth_ms(), 20);
+        // The limit keeps the rest for the next batch.
+        assert_eq!(queue.drain_ready(&mut out, SAMPLE_RATE), 2);
+        assert_eq!(queue.depth_ms(), 0);
+    }
+
+    #[test]
+    fn the_queue_bound_is_time_not_frames() {
+        // 20 ms at 16 kHz, fed as 10 ms frames: two fit, the third drops the
+        // oldest. A 30 ms mic frame and a 10 ms system frame then share the
+        // same wall-clock headroom.
+        let queue = FrameQueue::new(SAMPLE_RATE / 50);
+        for value in 0..3 {
+            queue.push(&vec![value as f32; SAMPLE_RATE / 100]);
+        }
+        assert_eq!(queue.dropped(), 1);
+        // The two newest 10 ms frames stay; the bound did not stretch.
+        assert_eq!(queue.depth_ms(), 20);
     }
 
     #[test]

@@ -45,8 +45,30 @@ pub const ENERGY_WINDOW: usize = 160;
 pub const WARMUP_MS: usize = 1_500;
 /// Warmup feed chunk: 30 ms at 16 kHz.
 pub const WARMUP_FRAME: usize = 480;
-/// Frames buffered per track before the oldest is dropped.
-pub const QUEUE_CAPACITY: usize = 512;
+/// Seconds of audio buffered per track before the oldest is dropped. Sized in
+/// time, not frames: the microphone's 30 ms frames and the system track's
+/// 10 ms frames must get the same wall-clock headroom. It has to cover one
+/// `finalize` of the longest segment (`MAX_SEGMENT_MS`) plus the stalls a
+/// loaded host inflicts on the worker: measured 25 s with this machine at
+/// load average 60 (the decoder itself never approaches real time any more).
+pub const QUEUE_SECONDS: usize = 60;
+/// Audio accumulated before one native `feed`. The native call's cost is
+/// dominated by its per-call fixed part (measured: 10-45 ms for a 10 ms
+/// frame), so feeding 10 ms system frames one by one cannot keep up; ~100 ms
+/// per call does.
+pub const FEED_BATCH_MS: usize = 100;
+/// A queue above this is a backlog: the worker switches to bigger chunks to
+/// drain it faster instead of carrying it through the next stall.
+pub const CATCHUP_ABOVE_MS: usize = 1_000;
+/// Chunk while draining a backlog. The same fixed per-call cost now buys
+/// 500 ms of audio, so the backlog shrinks at several times real time.
+pub const CATCHUP_BATCH_MS: usize = 500;
+/// A deep backlog gets the largest chunk: on a loaded host each native call
+/// can lose seconds to scheduling, so throughput is chunk size times calls the
+/// host managed to run. Measured at load 60: 500 ms chunks could not hold,
+/// 2 s chunks leave a stall worth 2 s of audio against 0.5 s.
+pub const DEEP_BACKLOG_MS: usize = 10_000;
+pub const DEEP_BATCH_MS: usize = 2_000;
 /// `live start` waits this long for both warmups and the first stream.
 pub const START_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -440,6 +462,8 @@ struct TrackWorker {
     model_path: PathBuf,
     backend: Backend,
     language: String,
+    /// `[live] live_debug`: per-feed, per-segment and per-drop timing.
+    debug: bool,
 }
 
 impl TrackWorker {
@@ -485,6 +509,15 @@ impl TrackWorker {
         self.queue.clear();
         let mut reported_drops = self.queue.dropped();
         let mut detector = SegmentDetector::new();
+        let mut last_feed: Option<Instant> = None;
+        let mut worst_feed = Duration::ZERO;
+        let mut feeds = 0_u64;
+        let mut pops = 0_u32;
+        let mut pop_wait = Duration::ZERO;
+        let mut batch: Vec<f32> = Vec::with_capacity(DEEP_BATCH_MS * capture::SAMPLE_RATE / 1000);
+        // Chosen when a batch starts, so the depth cannot flip the size while
+        // that batch is still filling and cut it short.
+        let mut target = batch_target(0);
         self.state.track_ready(channel);
         loop {
             let mut stream = session.stream(&run, &stream_options)?;
@@ -493,41 +526,124 @@ impl TrackWorker {
                 if self.stop.load(Ordering::Acquire) {
                     break;
                 }
-                let Some(frame) = self.queue.pop_timeout(Duration::from_millis(50)) else {
+                let pop_began = Instant::now();
+                let popped = self.queue.pop_timeout(Duration::from_millis(50));
+                pop_wait += pop_began.elapsed();
+                let Some(frame) = popped else {
                     account_drops(
                         &self.queue,
                         &self.journal,
                         &self.state,
                         channel,
                         &mut reported_drops,
+                        self.debug,
+                        last_feed,
                     );
                     continue;
                 };
+                pops += 1;
+                batch.extend_from_slice(&frame);
+                // Feed in ~100 ms chunks: one native call per chunk, not per
+                // captured frame. Captured audio waits in the queue meanwhile,
+                // which is what the queue is for. A backlog raises the chunk
+                // size, because one call then costs the same for 5x the audio.
+                let depth = self.queue.depth_ms();
+                // A deep queue is taken in one lock, not one wakeup per frame.
+                pops += self.queue.drain_ready(&mut batch, target) as u32;
+                if batch.len() < target {
+                    continue;
+                }
                 account_drops(
                     &self.queue,
                     &self.journal,
                     &self.state,
                     channel,
                     &mut reported_drops,
+                    self.debug,
+                    last_feed,
                 );
-                stream.feed(&frame)?;
-                self.state.note_text(channel, &stream.text().full);
-                if detector.observe(&frame) == SegmentEnd::Close {
+                let since = last_feed.map(|at| at.elapsed());
+                let began = Instant::now();
+                let update = stream.feed(&batch)?;
+                let decode = began.elapsed();
+                last_feed = Some(Instant::now());
+                worst_feed = worst_feed.max(decode);
+                feeds += 1;
+                // The snapshot is only re-read when `feed` says it moved, so a
+                // quiet stream costs one native decode and nothing else.
+                let wrote = Instant::now();
+                if update.result_changed {
+                    self.state.note_text(channel, &stream.text().full);
+                }
+                let text = wrote.elapsed();
+                if self.debug {
+                    log::info!(
+                        "Live debug {channel:?} feed: t={} {} samples decoded in {:.2} ms, queue depth {} ms, \
+                         segment {} ms, text {:.2} ms, since feed {:?}, pops {pops}, pop wait {:.2} ms",
+                        now_ms(),
+                        batch.len(),
+                        decode.as_secs_f64() * 1000.0,
+                        depth,
+                        detector.segment_ms(),
+                        text.as_secs_f64() * 1000.0,
+                        since,
+                        pop_wait.as_secs_f64() * 1000.0
+                    );
+                }
+                if detector.observe(&batch) == SegmentEnd::Close {
+                    let segment_ms = detector.segment_ms();
+                    let began = Instant::now();
                     stream.finalize()?;
+                    let finalize = began.elapsed();
+                    if self.debug {
+                        log::info!(
+                            "Live debug {channel:?} segment: {segment_ms} ms audio, {feeds} feeds, \
+                             worst feed {:.2} ms, finalize {:.2} ms, queue depth {} ms",
+                            worst_feed.as_secs_f64() * 1000.0,
+                            finalize.as_secs_f64() * 1000.0,
+                            self.queue.depth_ms()
+                        );
+                    }
                     append_segment(&self.journal, channel, &stream.text().full, &self.state)?;
                     closed = true;
                     break;
                 }
+                batch.clear();
+                target = batch_target(self.queue.depth_ms());
+                pops = 0;
+                pop_wait = Duration::ZERO;
             }
             if !closed {
-                // Stop: flush the segment being decoded, then leave.
+                // Stop: flush what was captured since the last batch, then the
+                // segment itself.
+                if !batch.is_empty() {
+                    stream.feed(&batch)?;
+                }
                 stream.finalize()?;
                 append_segment(&self.journal, channel, &stream.text().full, &self.state)?;
                 return Ok(());
             }
+            batch.clear();
+            target = batch_target(self.queue.depth_ms());
+            pops = 0;
+            pop_wait = Duration::ZERO;
             detector.next_segment();
+            worst_feed = Duration::ZERO;
+            feeds = 0;
         }
     }
+}
+
+/// How much audio one native `feed` should carry at the queue depth seen.
+fn batch_target(depth_ms: usize) -> usize {
+    let ms = if depth_ms > DEEP_BACKLOG_MS {
+        DEEP_BATCH_MS
+    } else if depth_ms > CATCHUP_ABOVE_MS {
+        CATCHUP_BATCH_MS
+    } else {
+        FEED_BATCH_MS
+    };
+    ms * capture::SAMPLE_RATE / 1000
 }
 
 /// A backlog is captured loss: journal one `gap`, never transcript text.
@@ -537,10 +653,22 @@ fn account_drops(
     state: &LiveState,
     channel: LiveChannel,
     reported: &mut u64,
+    debug: bool,
+    last_feed: Option<Instant>,
 ) {
     let dropped = queue.dropped();
     if dropped <= *reported {
         return;
+    }
+    if debug {
+        log::info!(
+            "Live debug {channel:?} backlog: +{} dropped frame(s) seen at depth {}/{}, \
+             {:?} since the last successful feed",
+            dropped - *reported,
+            queue.depth_ms(),
+            queue.capacity_ms(),
+            last_feed.map(|at| at.elapsed())
+        );
     }
     state.note_dropped(channel, dropped);
     if let Err(error) = lock(journal).append_gap(channel, "backlog") {
@@ -793,11 +921,14 @@ impl LiveManager {
             ),
             Arc::clone(&self.route),
         );
-        let system_queue = FrameQueue::new(QUEUE_CAPACITY);
+        let queue_samples = QUEUE_SECONDS * capture::SAMPLE_RATE;
+        let system_queue = FrameQueue::new(queue_samples);
+        system_queue.set_debug(self.config.live.live_debug);
         let capture = SystemCapture::spawn(system_target.clone(), Arc::clone(&system_queue))?;
         let capture = Arc::new(capture);
 
-        let mic_queue = FrameQueue::new(QUEUE_CAPACITY);
+        let mic_queue = FrameQueue::new(queue_samples);
+        mic_queue.set_debug(self.config.live.live_debug);
         let audio = Arc::new(VoiceAudio::new(
             mic,
             self.wav.clone(),
@@ -831,6 +962,7 @@ impl LiveManager {
             let stop = Arc::clone(&stop);
             let model_path = model_path.clone();
             let language = self.config.language.clone();
+            let debug = self.config.live.live_debug;
             workers.push(std::thread::spawn(move || {
                 TrackWorker {
                     channel,
@@ -841,6 +973,7 @@ impl LiveManager {
                     model_path,
                     backend,
                     language,
+                    debug,
                 }
                 .run();
             }));
@@ -1029,6 +1162,22 @@ mod tests {
         assert_eq!(record.text.as_deref(), Some("привет мир"));
         assert_eq!(record.channel, LiveChannel::Mic);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backlog_switches_to_bigger_feeds_so_it_drains() {
+        let steady = batch_target(0);
+        let catch_up = batch_target(CATCHUP_ABOVE_MS + 1);
+        assert_eq!(steady, FEED_BATCH_MS * capture::SAMPLE_RATE / 1000);
+        assert_eq!(catch_up, CATCHUP_BATCH_MS * capture::SAMPLE_RATE / 1000);
+        assert!(catch_up > steady);
+        // At the threshold exactly the steady chunk is still used.
+        assert_eq!(batch_target(CATCHUP_ABOVE_MS), steady);
+        // A deep backlog buys the largest chunk.
+        assert_eq!(
+            batch_target(DEEP_BACKLOG_MS + 1),
+            DEEP_BATCH_MS * capture::SAMPLE_RATE / 1000
+        );
     }
 
     #[test]
