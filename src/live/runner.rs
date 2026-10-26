@@ -1,9 +1,10 @@
 //! The live core: two independent transcribe-cpp models, one per track, the
 //! segment boundary (300 ms of low energy below 1% of the track peak, a 1.8 s
-//! floor and a 60 s cap), the transcript journal and the run's visible state.
+//! floor and a 60 s cap), the transcript journal, delivery into the bound
+//! session and the run's visible state.
 //!
-//! Delivery is not part of this slice: a finalized segment ends in the
-//! journal and nothing is sent anywhere.
+//! A finalized segment is journaled first and only then becomes eligible for
+//! delivery (`crate::live::delivery`).
 //!
 //! One model per track: a stream leases its model for its whole life and a
 //! second stream on the same model returns `Error::Busy` (`E-03`). On this
@@ -15,6 +16,7 @@ use crate::config::Config;
 use crate::engine::{voice_language, VoiceRoute};
 use crate::journal::now_ms;
 use crate::live::capture::{self, FrameQueue, SystemCapture, SystemTarget, HEALTH_POLL};
+use crate::live::delivery::{Delivery, DeliveryHandle};
 use crate::live::journal::{LiveChannel, LiveJournal, LiveJournalRecord};
 use crate::live::mode::{Mode, ModeGuard};
 use crate::live::registry;
@@ -169,6 +171,30 @@ impl Default for TrackState {
     }
 }
 
+/// What `diktor live status` reports about the bound session.
+#[derive(Clone, Debug, Default)]
+struct DeliveryStatus {
+    /// Milliseconds since the epoch of the last successful batch.
+    last_ts: Option<i64>,
+    /// Batches sent in this run.
+    sent: u64,
+    /// Failures since the last success, in a row.
+    failures: u64,
+    error: Option<String>,
+}
+
+impl DeliveryStatus {
+    fn state(&self) -> &'static str {
+        if self.error.is_some() {
+            "failed"
+        } else if self.sent > 0 {
+            "delivered"
+        } else {
+            "idle"
+        }
+    }
+}
+
 struct Inner {
     phase: &'static str,
     target: LiveTarget,
@@ -177,6 +203,7 @@ struct Inner {
     run: String,
     started_at: i64,
     tracks: [TrackState; 2],
+    delivery: DeliveryStatus,
 }
 
 /// The run's current state, read by `diktor live status` and by the start wait.
@@ -185,7 +212,12 @@ pub struct LiveState {
 }
 
 impl LiveState {
-    fn new(target: LiveTarget, sink: SystemTarget, journal_dir: PathBuf, run: String) -> Self {
+    pub(crate) fn new(
+        target: LiveTarget,
+        sink: SystemTarget,
+        journal_dir: PathBuf,
+        run: String,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 phase: "starting",
@@ -195,8 +227,26 @@ impl LiveState {
                 run,
                 started_at: now_ms(),
                 tracks: [TrackState::default(), TrackState::default()],
+                delivery: DeliveryStatus::default(),
             }),
         }
+    }
+
+    /// One batch reached the bound session: clear the failure state.
+    pub(crate) fn delivery_sent(&self, ts: i64) {
+        let mut inner = lock(&self.inner);
+        inner.delivery.last_ts = Some(ts);
+        inner.delivery.sent += 1;
+        inner.delivery.failures = 0;
+        inner.delivery.error = None;
+    }
+
+    /// A batch did not reach the bound session. The visible error stays until
+    /// the next success; the journal keeps growing.
+    pub(crate) fn delivery_failed(&self, reason: &str) {
+        let mut inner = lock(&self.inner);
+        inner.delivery.failures += 1;
+        inner.delivery.error = Some(reason.to_string());
     }
 
     fn refresh(inner: &mut Inner) {
@@ -316,6 +366,13 @@ impl LiveState {
             "startedAt": inner.started_at,
             "error": Self::error_of(&inner),
             "tracks": tracks,
+            "delivery": {
+                "state": inner.delivery.state(),
+                "lastDeliveryTs": inner.delivery.last_ts,
+                "sent": inner.delivery.sent,
+                "consecutiveFailures": inner.delivery.failures,
+                "error": inner.delivery.error,
+            },
         })
     }
 
@@ -541,6 +598,7 @@ pub struct LiveRun {
     audio: Arc<VoiceAudio>,
     route: Arc<VoiceRoute>,
     guard: Arc<ModeGuard>,
+    delivery: Option<DeliveryHandle>,
     stopped: bool,
 }
 
@@ -567,6 +625,10 @@ impl LiveRun {
         }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
+        }
+        // Only now are the open segments finalized: the last batch sees them.
+        if let Some(mut delivery) = self.delivery.take() {
+            delivery.finish();
         }
         self.guard.release(Mode::Live);
         log::info!("Live run stopped");
@@ -713,11 +775,24 @@ impl LiveManager {
         let journal = Arc::new(Mutex::new(LiveJournal::open(&root, &run_name)?));
         let journal_dir = lock(&journal).directory().to_path_buf();
         let state = Arc::new(LiveState::new(
-            target,
+            target.clone(),
             system_target.clone(),
-            journal_dir,
+            journal_dir.clone(),
             run_name.clone(),
         ));
+        // Delivery is bound once, here: it reuses this socket and pid for the
+        // whole run and never looks a session up again.
+        let delivery = DeliveryHandle::start(
+            Delivery::new(
+                journal_dir,
+                &target,
+                registry::sessions_dir(),
+                &self.config.live,
+                Arc::clone(&state),
+                Instant::now(),
+            ),
+            Arc::clone(&self.route),
+        );
         let system_queue = FrameQueue::new(QUEUE_CAPACITY);
         let capture = SystemCapture::spawn(system_target.clone(), Arc::clone(&system_queue))?;
         let capture = Arc::new(capture);
@@ -794,6 +869,7 @@ impl LiveManager {
             audio,
             route: Arc::clone(&self.route),
             guard: Arc::clone(&self.guard),
+            delivery: Some(delivery),
             stopped: false,
         })
     }

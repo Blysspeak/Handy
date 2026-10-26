@@ -173,6 +173,9 @@ pub struct VoiceRoute {
     /// Echo guard: while `diktor say` plays (and a short tail after), the
     /// model hears silence and the VAD reports no speech.
     muted_until: Mutex<Option<Instant>>,
+    /// The live microphone's VAD at the last callback. Delivery reads it at
+    /// push time to suppress a proactive invitation while the owner speaks.
+    live_speaking: std::sync::atomic::AtomicBool,
 }
 
 /// Room echo and the output buffer outlast the playback a little.
@@ -220,9 +223,19 @@ impl VoiceRoute {
     }
 
     pub fn voice_activity(&self, speech: bool) {
+        let speaking = speech && !self.muted();
+        self.live_speaking
+            .store(speaking, std::sync::atomic::Ordering::Relaxed);
         if let Some(queue) = voice_lock(&self.voice).as_ref() {
-            queue.speech_activity(speech && !self.muted());
+            queue.speech_activity(speaking);
         }
+    }
+
+    /// Whether the live microphone's VAD last reported speech. Used by live
+    /// delivery only; dictation keeps its own queue state.
+    pub fn live_speaking(&self) -> bool {
+        self.live_speaking
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

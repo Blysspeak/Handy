@@ -3,10 +3,12 @@
 //!
 //! This slice owns the live core: capture (`capture`), the two-model runner,
 //! segment bounding, the transcript journal and the visible run state
-//! (`runner`), the Claude session target registry (`diktor live targets`), the
-//! PipeWire sink listing (`diktor live sinks`), and the one-microphone guard
-//! (`mode`). Delivery, rotation and UI are not implemented yet.
+//! (`runner`), inbox delivery (`delivery`), the Claude session target registry
+//! (`diktor live targets`), the PipeWire sink listing (`diktor live sinks`),
+//! and the one-microphone guard (`mode`). Rotation, `live copy` and the UI are
+//! not implemented yet.
 pub mod capture;
+pub mod delivery;
 pub mod journal;
 pub mod mode;
 pub mod registry;

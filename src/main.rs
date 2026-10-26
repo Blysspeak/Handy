@@ -950,6 +950,19 @@ fn print_live(live: &Value, json: bool) {
             println!("  {last}");
         }
     }
+    let delivery = &live["delivery"];
+    if !delivery.is_null() {
+        println!(
+            "delivery: {} · sent {} · failures {} · last {}",
+            text(&delivery["state"]),
+            text(&delivery["sent"]),
+            text(&delivery["consecutiveFailures"]),
+            text(&delivery["lastDeliveryTs"])
+        );
+        if let Some(error) = delivery["error"].as_str() {
+            println!("  delivery error: {error}");
+        }
+    }
     if let Some(error) = live["error"].as_str() {
         println!("error: {error}");
     }

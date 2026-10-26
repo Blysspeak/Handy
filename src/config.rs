@@ -58,8 +58,9 @@ pub struct LiveConfig {
     pub push_min_interval_sec: u64,
     /// At least this many new characters accumulated since the last push.
     pub push_min_chars: usize,
-    /// Hard cap: push even a slow talker once this long has passed.
-    pub push_max_interval_sec: u64,
+    /// The assistant may speak on its own after a batch (`off`, `silent` or
+    /// `invite` is derived from this and the owner's speech state).
+    pub proactive: bool,
     /// Journal root; empty follows the XDG state directory.
     pub journal_dir: String,
 }
@@ -70,9 +71,9 @@ impl Default for LiveConfig {
             session: String::new(),
             mic: String::new(),
             sink: String::new(),
-            push_min_interval_sec: 30,
-            push_min_chars: 200,
-            push_max_interval_sec: 90,
+            push_min_interval_sec: 10,
+            push_min_chars: 40,
+            proactive: true,
             journal_dir: String::new(),
         }
     }
@@ -444,9 +445,9 @@ mod tests {
         // A config written before `[live]` existed still parses.
         let config: Config = toml::from_str("model = \"x.gguf\"\n").unwrap();
         assert_eq!(config.live, LiveConfig::default());
-        assert_eq!(config.live.push_min_interval_sec, 30);
-        assert_eq!(config.live.push_min_chars, 200);
-        assert_eq!(config.live.push_max_interval_sec, 90);
+        assert_eq!(config.live.push_min_interval_sec, 10);
+        assert_eq!(config.live.push_min_chars, 40);
+        assert!(config.live.proactive);
 
         let config: Config = toml::from_str(
             "[live]\n\
@@ -455,7 +456,7 @@ mod tests {
              sink = \"18735\"\n\
              push_min_interval_sec = 5\n\
              push_min_chars = 50\n\
-             push_max_interval_sec = 60\n\
+             proactive = false\n\
              journal_dir = \"/tmp/j\"\n",
         )
         .unwrap();
@@ -467,41 +468,37 @@ mod tests {
                 sink: "18735".into(),
                 push_min_interval_sec: 5,
                 push_min_chars: 50,
-                push_max_interval_sec: 60,
+                proactive: false,
                 journal_dir: "/tmp/j".into(),
             }
         );
         // deny_unknown_fields reaches into the section; silence is no longer a
-        // gate, so its old key must not linger.
+        // gate and there is no maximum interval, so their old keys must not
+        // linger.
         assert!(toml::from_str::<Config>("[live]\nbogus = 1").is_err());
         assert!(toml::from_str::<Config>("[live]\nlatency_ms = 20").is_err());
         assert!(toml::from_str::<Config>("[live]\npush_on_silence_ms = 900").is_err());
+        assert!(toml::from_str::<Config>("[live]\npush_max_interval_sec = 90").is_err());
     }
 
     #[test]
     fn default_live_section_has_the_settled_cadence() {
         let config: Config = toml::from_str("").unwrap();
         let live = config.live;
-        assert_eq!(
-            (
-                live.push_min_interval_sec,
-                live.push_min_chars,
-                live.push_max_interval_sec
-            ),
-            (30, 200, 90)
-        );
+        assert_eq!((live.push_min_interval_sec, live.push_min_chars), (10, 40));
+        assert!(live.proactive);
         // Printed with `--nocapture` as the resolved section of a config
         // parsed with defaults.
         println!(
             "[live]\nsession = {:?}\nmic = {:?}\nsink = {:?}\n\
              push_min_interval_sec = {}\npush_min_chars = {}\n\
-             push_max_interval_sec = {}\njournal_dir = {:?}",
+             proactive = {}\njournal_dir = {:?}",
             live.session,
             live.mic,
             live.sink,
             live.push_min_interval_sec,
             live.push_min_chars,
-            live.push_max_interval_sec,
+            live.proactive,
             live.journal_dir
         );
     }
