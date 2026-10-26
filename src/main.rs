@@ -10,6 +10,7 @@ mod fuzzy;
 mod glossary;
 mod ipc;
 mod journal;
+mod live;
 mod models;
 mod tts;
 mod vocabulary;
@@ -129,8 +130,29 @@ enum Command {
         #[arg(value_parser = ["open", "close", "toggle"], default_value = "toggle")]
         action: String,
     },
+    /// Live mode: Claude Code session targets and PipeWire sinks.
+    Live {
+        #[command(subcommand)]
+        action: LiveAction,
+    },
     /// Input device names accepted by `input_device` in the config.
     Devices,
+}
+
+#[derive(Subcommand)]
+enum LiveAction {
+    /// Running Claude Code sessions that accept live messages.
+    Targets {
+        /// One JSON document for the panel.
+        #[arg(long, required = true)]
+        json: bool,
+    },
+    /// PipeWire sinks usable as the system-audio source.
+    Sinks {
+        /// One JSON document for the panel.
+        #[arg(long, required = true)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -221,6 +243,7 @@ fn main() -> ExitCode {
         Command::Model { action } => model_command(action),
         Command::Tts { action } => tts_command(action),
         Command::Panel { action } => panel(&action),
+        Command::Live { action } => live_command(action),
         Command::Devices => devices(),
     };
     match result {
@@ -771,6 +794,21 @@ fn exit_code(reply: &Value) -> ExitCode {
 fn devices() -> anyhow::Result<ExitCode> {
     for (name, default) in audio::device_names()? {
         println!("{name}{}", if default { "  (default)" } else { "" });
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `diktor live targets|sinks`: listing only, never a socket connect or write.
+fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
+    match action {
+        LiveAction::Targets { json: _ } => {
+            let targets = live::registry::targets()?;
+            println!("{}", serde_json::to_string(&targets)?);
+        }
+        LiveAction::Sinks { json: _ } => {
+            let sinks = live::sinks::sinks()?;
+            println!("{}", serde_json::to_string(&sinks)?);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -39,6 +39,53 @@ pub struct Config {
     pub claude_glossary: String,
     /// `diktor say`: engine, voice, speed.
     pub tts: crate::tts::TtsConfig,
+    /// Live mode: bound session, audio sources, delivery cadence and journal.
+    pub live: LiveConfig,
+}
+
+/// `[live]`. Every key is optional; empty strings keep following the daemon's
+/// defaults (ask for a session, the configured microphone, the default sink).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveConfig {
+    /// Bound Claude session ID; empty means the panel asks.
+    pub session: String,
+    /// Microphone name from `diktor devices`; empty follows `input_device`.
+    pub mic: String,
+    /// Sink node name or `object.serial`; empty follows the default sink.
+    pub sink: String,
+    /// Floor between delivered batches.
+    pub push_min_interval_sec: u64,
+    /// Silence after the last text record that makes a batch eligible.
+    pub push_on_silence_ms: u64,
+    /// Journal root; empty follows the XDG state directory.
+    pub journal_dir: String,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            session: String::new(),
+            mic: String::new(),
+            sink: String::new(),
+            push_min_interval_sec: 20,
+            push_on_silence_ms: 800,
+            journal_dir: String::new(),
+        }
+    }
+}
+
+impl LiveConfig {
+    /// `[live] journal_dir`, else the XDG state directory.
+    // The live journal is not wired to a CLI in this slice yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn journal_root(&self) -> PathBuf {
+        if self.journal_dir.is_empty() {
+            state_dir()
+        } else {
+            PathBuf::from(&self.journal_dir)
+        }
+    }
 }
 
 impl Default for Config {
@@ -57,6 +104,7 @@ impl Default for Config {
             fuzzy_terms: true,
             claude_glossary: "auto".into(),
             tts: crate::tts::TtsConfig::default(),
+            live: LiveConfig::default(),
         }
     }
 }
@@ -179,6 +227,15 @@ pub fn data_dir() -> PathBuf {
     std::env::var_os("DIKTOR_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| xdg("XDG_DATA_HOME", ".local/share").join("diktor"))
+}
+
+/// Live transcript journals: `$DIKTOR_STATE_DIR`, else `$XDG_STATE_HOME/diktor`,
+/// default `~/.local/state/diktor` (`[live] journal_dir` overrides it).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("DIKTOR_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| xdg("XDG_STATE_HOME", ".local/state").join("diktor"))
 }
 
 /// Socket and bar state: `$DIKTOR_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/diktor`
@@ -376,5 +433,89 @@ mod tests {
         assert_eq!(config.keep_days, defaults.keep_days);
         assert_eq!(config.keep_phrases, defaults.keep_phrases);
         assert_eq!(config.tts, defaults.tts);
+        assert_eq!(config.live, defaults.live);
+    }
+
+    #[test]
+    fn live_section_is_optional_and_rejects_unknown_keys() {
+        // A config written before `[live]` existed still parses.
+        let config: Config = toml::from_str("model = \"x.gguf\"\n").unwrap();
+        assert_eq!(config.live, LiveConfig::default());
+        assert_eq!(config.live.push_min_interval_sec, 20);
+        assert_eq!(config.live.push_on_silence_ms, 800);
+
+        let config: Config = toml::from_str(
+            "[live]\n\
+             session = \"abc\"\n\
+             mic = \"pipewire\"\n\
+             sink = \"18735\"\n\
+             push_min_interval_sec = 5\n\
+             push_on_silence_ms = 900\n\
+             journal_dir = \"/tmp/j\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.live,
+            LiveConfig {
+                session: "abc".into(),
+                mic: "pipewire".into(),
+                sink: "18735".into(),
+                push_min_interval_sec: 5,
+                push_on_silence_ms: 900,
+                journal_dir: "/tmp/j".into(),
+            }
+        );
+        // deny_unknown_fields reaches into the section.
+        assert!(toml::from_str::<Config>("[live]\nbogus = 1").is_err());
+        assert!(toml::from_str::<Config>("[live]\nlatency_ms = 20").is_err());
+    }
+
+    #[test]
+    fn live_values_round_trip_through_save_value() {
+        let directory =
+            std::env::temp_dir().join(format!("diktor-config-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let path = directory.join("config.toml");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(&path, "model = \"x.gguf\"\n").unwrap();
+        // The pre-existing file has no [live]; defaults still load.
+        assert_eq!(Config::load(&path).unwrap().live, LiveConfig::default());
+        save_value(
+            &path,
+            Some("live"),
+            "mic",
+            toml::Value::String("pipewire".into()),
+        )
+        .unwrap();
+        save_value(
+            &path,
+            Some("live"),
+            "push_min_interval_sec",
+            toml::Value::Integer(5),
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(
+            config.live,
+            LiveConfig {
+                mic: "pipewire".into(),
+                push_min_interval_sec: 5,
+                ..LiveConfig::default()
+            }
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn live_journal_root_follows_the_config_then_the_state_dir() {
+        let configured = LiveConfig {
+            journal_dir: "/tmp/live-journal".into(),
+            ..LiveConfig::default()
+        };
+        assert_eq!(
+            configured.journal_root(),
+            PathBuf::from("/tmp/live-journal")
+        );
+        assert_eq!(LiveConfig::default().journal_root(), state_dir());
     }
 }
