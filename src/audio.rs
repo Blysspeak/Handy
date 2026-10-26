@@ -31,6 +31,8 @@ impl RecordingReadiness {
 
 /// `diktor daemon --input-wav`: replayed at every voice start instead of
 /// opening the microphone (end-to-end checks without any audio device).
+/// Cloneable so the live run replays the same WAV instead of the microphone.
+#[derive(Clone)]
 pub struct WavInput {
     samples: Arc<Vec<f32>>,
     sample_rate: u32,

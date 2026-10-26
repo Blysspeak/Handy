@@ -137,7 +137,7 @@ fn drive_voice_session(
     Ok(())
 }
 
-fn voice_language(requested: &str, languages: &[String]) -> Result<Option<String>> {
+pub(crate) fn voice_language(requested: &str, languages: &[String]) -> Result<Option<String>> {
     if languages.is_empty() || requested == "auto" {
         return Ok(None);
     }
@@ -167,6 +167,9 @@ fn voice_language(requested: &str, languages: &[String]) -> Result<Option<String
 #[derive(Default)]
 pub struct VoiceRoute {
     voice: Mutex<Option<Arc<VoiceQueue>>>,
+    /// Live mode's consumer of the same microphone frames. Only one of this and
+    /// `voice` is ever set: the microphone has one owner (`live::mode`).
+    live: Mutex<Option<Arc<crate::live::capture::FrameQueue>>>,
     /// Echo guard: while `diktor say` plays (and a short tail after), the
     /// model hears silence and the VAD reports no speech.
     muted_until: Mutex<Option<Instant>>,
@@ -190,7 +193,22 @@ impl VoiceRoute {
         *voice_lock(&self.muted_until) = Some(Instant::now() + ECHO_TAIL);
     }
 
+    /// Attach (or detach) the live run's frame queue. Checked before the
+    /// dictation queue: live is a separate path and never enters a `VoiceQueue`.
+    pub fn attach_live(&self, queue: Option<Arc<crate::live::capture::FrameQueue>>) {
+        *voice_lock(&self.live) = queue;
+    }
+
     pub fn feed(&self, frame: &[f32]) {
+        if let Some(live) = voice_lock(&self.live).as_ref() {
+            if self.muted() {
+                // The echo guard silences live too: it must not transcribe
+                // `diktor say` through the microphone.
+                live.push(&vec![0.0; frame.len()]);
+            } else {
+                live.push(frame);
+            }
+        }
         if let Some(voice) = voice_lock(&self.voice).as_ref() {
             if self.muted() {
                 // Same timing, no sound: phrase boundaries keep working.

@@ -5,6 +5,7 @@ pub mod state;
 use crate::audio::VoiceAudio;
 use crate::engine::{voice_error_code, Transcriber};
 use crate::journal::{Journal, Phrase};
+use crate::live::mode::{Mode, ModeGuard};
 use bar_state::BarState;
 use desktop::DesktopBridge;
 use state::{
@@ -54,6 +55,8 @@ pub struct VoiceSessionManager {
     runtime: PathBuf,
     /// The glossary, applied to every final phrase.
     rewrite: Option<Rewrite>,
+    /// The microphone is one physical device; live and dictation are exclusive.
+    mode: Arc<ModeGuard>,
 }
 
 impl VoiceSessionManager {
@@ -63,6 +66,7 @@ impl VoiceSessionManager {
         journal: Arc<Journal>,
         runtime: PathBuf,
         rewrite: Option<Rewrite>,
+        mode: Arc<ModeGuard>,
     ) -> Arc<Self> {
         let manager = Arc::new(Self {
             audio,
@@ -76,6 +80,7 @@ impl VoiceSessionManager {
             bar: OnceLock::new(),
             runtime,
             rewrite,
+            mode,
         });
         manager.reload_rescue();
         manager
@@ -91,7 +96,9 @@ impl VoiceSessionManager {
                     return;
                 };
                 match event.as_str() {
-                    "toggle" => manager.toggle(),
+                    "toggle" => {
+                        let _ = manager.toggle();
+                    }
                     "failed" => {
                         if let Some(queue) = lock(&manager.session).as_ref() {
                             queue.fault("desktop");
@@ -123,25 +130,33 @@ impl VoiceSessionManager {
         lock(&self.session).as_ref().map(|queue| queue.snapshot())
     }
 
-    pub fn toggle(self: &Arc<Self>) {
+    /// Start or stop dictation. A live run owns the microphone, so a start is
+    /// refused with a visible reason and the live run keeps going.
+    pub fn toggle(self: &Arc<Self>) -> Result<(), String> {
         // Toggling either way closes the rescue popup; the text stays waiting.
         self.dismiss_rescue();
         if self.busy.load(Ordering::Acquire) {
             self.stop();
-            return;
+            return Ok(());
+        }
+        if let Err(reason) = self.mode.acquire(Mode::Dictation) {
+            log::warn!("Voice toggle refused: {reason}");
+            return Err(reason);
         }
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return;
+            self.mode.release(Mode::Dictation);
+            return Ok(());
         }
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let queue = Arc::new(VoiceQueue::with_rewrite(generation, self.rewrite.clone()));
         *lock(&self.session) = Some(Arc::clone(&queue));
         let manager = Arc::clone(self);
         std::thread::spawn(move || manager.run(queue));
+        Ok(())
     }
 
     fn run(self: Arc<Self>, queue: Arc<VoiceQueue>) {
@@ -294,6 +309,8 @@ impl VoiceSessionManager {
         queue.stopped();
         self.publish(&queue);
         self.busy.store(false, Ordering::Release);
+        // The microphone is free again only after the lease is actually gone.
+        self.mode.release(Mode::Dictation);
     }
 
     fn publish(&self, queue: &VoiceQueue) {
@@ -493,5 +510,48 @@ impl VoiceSessionManager {
         if let Some(bridge) = lock(&self.desktop).clone() {
             bridge.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A manager whose model and microphone are never opened: the mode guard
+    /// refuses before any device work.
+    fn quiet_manager(mode: Arc<ModeGuard>) -> Arc<VoiceSessionManager> {
+        let directory =
+            std::env::temp_dir().join(format!("diktor-voice-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let route = Arc::new(crate::engine::VoiceRoute::default());
+        let audio = Arc::new(VoiceAudio::new(
+            None,
+            None,
+            PathBuf::from("/nonexistent/silero_vad.onnx"),
+            Arc::clone(&route),
+        ));
+        let transcription = Transcriber::new(
+            PathBuf::from("/nonexistent/model.gguf"),
+            transcribe_cpp::Backend::Cpu,
+            "auto".into(),
+            route,
+        );
+        let journal = Arc::new(Journal::open(&directory, 30, 1_000).unwrap());
+        VoiceSessionManager::new(audio, transcription, journal, directory, None, mode)
+    }
+
+    #[test]
+    fn dictation_is_refused_while_live_owns_the_microphone() {
+        let mode = Arc::new(ModeGuard::default());
+        mode.acquire(Mode::Live).unwrap();
+        let manager = quiet_manager(Arc::clone(&mode));
+        assert_eq!(
+            manager.toggle().unwrap_err(),
+            "идёт live: остановите его перед диктовкой"
+        );
+        // Refused before any microphone work: no run, no second consumer.
+        assert!(!manager.busy.load(Ordering::Acquire));
+        assert!(lock(&manager.session).is_none());
+        assert_eq!(mode.owner(), Some(Mode::Live));
     }
 }

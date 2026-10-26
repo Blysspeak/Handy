@@ -1,0 +1,1017 @@
+//! The live core: two independent transcribe-cpp models, one per track, the
+//! segment boundary (300 ms of low energy below 1% of the track peak, a 1.8 s
+//! floor and a 60 s cap), the transcript journal and the run's visible state.
+//!
+//! Delivery is not part of this slice: a finalized segment ends in the
+//! journal and nothing is sent anywhere.
+//!
+//! One model per track: a stream leases its model for its whole life and a
+//! second stream on the same model returns `Error::Busy` (`E-03`). On this
+//! model `text().committed` stays empty until `finalize`, so `text().full` is
+//! the only live-change signal and the journal unit is the finalized segment
+//! (`voice-lab/diktor-live-vram/vram_result.txt:47`).
+use crate::audio::{VoiceAudio, WavInput};
+use crate::config::Config;
+use crate::engine::{voice_language, VoiceRoute};
+use crate::journal::now_ms;
+use crate::live::capture::{self, FrameQueue, SystemCapture, SystemTarget, HEALTH_POLL};
+use crate::live::journal::{LiveChannel, LiveJournal, LiveJournalRecord};
+use crate::live::mode::{Mode, ModeGuard};
+use crate::live::registry;
+use crate::live::target::LiveTarget;
+use crate::voice_session::state::lock;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, StreamOptions, Task};
+
+/// Segment floor: a cut never lands before this.
+pub const MIN_SEGMENT_MS: usize = 1_800;
+/// Low-energy run that closes a segment.
+pub const SILENCE_CUT_MS: usize = 300;
+/// Safety net for pause-free speech.
+pub const MAX_SEGMENT_MS: usize = 60_000;
+/// RMS below this fraction of the track's running peak counts as silence.
+pub const ENERGY_FRACTION: f32 = 0.01;
+/// The detector's energy window: 10 ms at 16 kHz.
+pub const ENERGY_WINDOW: usize = 160;
+/// Warmup audio: about 1.5 s of silence before the state reports listening.
+pub const WARMUP_MS: usize = 1_500;
+/// Warmup feed chunk: 30 ms at 16 kHz.
+pub const WARMUP_FRAME: usize = 480;
+/// Frames buffered per track before the oldest is dropped.
+pub const QUEUE_CAPACITY: usize = 512;
+/// `live start` waits this long for both warmups and the first stream.
+pub const START_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A segment ends when the caller should `finalize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentEnd {
+    Continue,
+    Close,
+}
+
+/// Per-track boundary detector over arbitrary frame sizes (the microphone
+/// delivers 30 ms frames, the system track 10 ms). Energy is always measured
+/// in 10 ms windows, and a partial window is carried into the next frame.
+pub struct SegmentDetector {
+    /// The loudest RMS seen on this track since the run started.
+    peak: f32,
+    carry: Vec<f32>,
+    segment_samples: usize,
+    silent_samples: usize,
+}
+
+impl Default for SegmentDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SegmentDetector {
+    pub fn new() -> Self {
+        Self {
+            peak: 0.0,
+            carry: Vec::with_capacity(ENERGY_WINDOW),
+            segment_samples: 0,
+            silent_samples: 0,
+        }
+    }
+
+    /// Account one fed frame and report whether the segment closes after it.
+    /// No overlap: the frame that completes the cut belongs to this segment.
+    pub fn observe(&mut self, frame: &[f32]) -> SegmentEnd {
+        self.segment_samples += frame.len();
+        let mut rest = frame;
+        if !self.carry.is_empty() {
+            let take = (ENERGY_WINDOW - self.carry.len()).min(rest.len());
+            self.carry.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.carry.len() == ENERGY_WINDOW {
+                let window = std::mem::take(&mut self.carry);
+                self.observe_window(&window);
+            }
+        }
+        while rest.len() >= ENERGY_WINDOW {
+            let (window, tail) = rest.split_at(ENERGY_WINDOW);
+            self.observe_window(window);
+            rest = tail;
+        }
+        self.carry.extend_from_slice(rest);
+
+        if self.segment_samples >= MAX_SEGMENT_MS * capture::SAMPLE_RATE / 1000 {
+            return SegmentEnd::Close;
+        }
+        if self.segment_samples >= MIN_SEGMENT_MS * capture::SAMPLE_RATE / 1000
+            && self.silent_samples >= SILENCE_CUT_MS * capture::SAMPLE_RATE / 1000
+        {
+            return SegmentEnd::Close;
+        }
+        SegmentEnd::Continue
+    }
+
+    fn observe_window(&mut self, window: &[f32]) {
+        let energy = window.iter().map(|sample| sample * sample).sum::<f32>();
+        let rms = (energy / window.len() as f32).sqrt();
+        self.peak = self.peak.max(rms);
+        if self.peak > 0.0 && rms < self.peak * ENERGY_FRACTION {
+            self.silent_samples += window.len();
+        } else {
+            self.silent_samples = 0;
+        }
+    }
+
+    /// Begin the next segment; the track peak carries over.
+    pub fn next_segment(&mut self) {
+        self.carry.clear();
+        self.segment_samples = 0;
+        self.silent_samples = 0;
+    }
+
+    /// The open segment's length; used by the bounding tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn segment_ms(&self) -> usize {
+        self.segment_samples * 1000 / capture::SAMPLE_RATE
+    }
+}
+
+/// Per-track health as the CLI and the panel read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackHealth {
+    Starting,
+    Listening,
+    Failed,
+}
+
+#[derive(Clone)]
+struct TrackState {
+    health: TrackHealth,
+    reason: Option<String>,
+    last: String,
+    last_segment_ts: Option<i64>,
+    dropped: u64,
+}
+
+impl Default for TrackState {
+    fn default() -> Self {
+        Self {
+            health: TrackHealth::Starting,
+            reason: None,
+            last: String::new(),
+            last_segment_ts: None,
+            dropped: 0,
+        }
+    }
+}
+
+struct Inner {
+    phase: &'static str,
+    target: LiveTarget,
+    sink: SystemTarget,
+    journal_dir: PathBuf,
+    run: String,
+    started_at: i64,
+    tracks: [TrackState; 2],
+}
+
+/// The run's current state, read by `diktor live status` and by the start wait.
+pub struct LiveState {
+    inner: Mutex<Inner>,
+}
+
+impl LiveState {
+    fn new(target: LiveTarget, sink: SystemTarget, journal_dir: PathBuf, run: String) -> Self {
+        Self {
+            inner: Mutex::new(Inner {
+                phase: "starting",
+                target,
+                sink,
+                journal_dir,
+                run,
+                started_at: now_ms(),
+                tracks: [TrackState::default(), TrackState::default()],
+            }),
+        }
+    }
+
+    fn refresh(inner: &mut Inner) {
+        let failed = inner
+            .tracks
+            .iter()
+            .filter(|track| track.health == TrackHealth::Failed)
+            .count();
+        let listening = inner
+            .tracks
+            .iter()
+            .filter(|track| track.health == TrackHealth::Listening)
+            .count();
+        inner.phase = if failed == inner.tracks.len() {
+            "error"
+        } else if listening == inner.tracks.len() {
+            "listening"
+        } else if listening > 0 && failed > 0 {
+            // One track is audible, the other is visibly lost.
+            "degraded"
+        } else {
+            "starting"
+        };
+    }
+
+    pub fn track_ready(&self, channel: LiveChannel) {
+        let mut inner = lock(&self.inner);
+        inner.tracks[channel.index()].health = TrackHealth::Listening;
+        Self::refresh(&mut inner);
+    }
+
+    pub fn track_failed(&self, channel: LiveChannel, reason: &str) {
+        let mut inner = lock(&self.inner);
+        let track = &mut inner.tracks[channel.index()];
+        if track.health == TrackHealth::Failed {
+            return;
+        }
+        track.health = TrackHealth::Failed;
+        track.reason = Some(reason.to_string());
+        Self::refresh(&mut inner);
+        log::warn!("Live {channel:?} track failed: {reason}");
+    }
+
+    fn note_text(&self, channel: LiveChannel, text: &str) {
+        let mut inner = lock(&self.inner);
+        let track = &mut inner.tracks[channel.index()];
+        if track.last != text {
+            text.clone_into(&mut track.last);
+        }
+    }
+
+    fn note_segment(&self, channel: LiveChannel, ts: i64) {
+        lock(&self.inner).tracks[channel.index()].last_segment_ts = Some(ts);
+    }
+
+    fn note_dropped(&self, channel: LiveChannel, dropped: u64) {
+        lock(&self.inner).tracks[channel.index()].dropped = dropped;
+    }
+
+    fn track_health(&self, channel: LiveChannel) -> TrackHealth {
+        lock(&self.inner).tracks[channel.index()].health
+    }
+
+    fn all_failed(&self) -> bool {
+        lock(&self.inner)
+            .tracks
+            .iter()
+            .all(|track| track.health == TrackHealth::Failed)
+    }
+
+    fn phase(&self) -> &'static str {
+        lock(&self.inner).phase
+    }
+
+    fn error(&self) -> Option<String> {
+        lock(&self.inner)
+            .tracks
+            .iter()
+            .find_map(|track| track.reason.clone())
+    }
+
+    fn session_id(&self) -> String {
+        lock(&self.inner).target.session_id.clone()
+    }
+
+    /// The JSON `diktor live status --json` and the IPC `status` reply carry.
+    pub fn status_json(&self) -> Value {
+        let inner = lock(&self.inner);
+        let tracks: Vec<Value> = LiveChannel::ALL
+            .iter()
+            .map(|channel| {
+                let track = &inner.tracks[channel.index()];
+                json!({
+                    "channel": channel,
+                    "health": track.health,
+                    "reason": track.reason,
+                    "last": track.last,
+                    "lastSegmentTs": track.last_segment_ts,
+                    "dropped": track.dropped,
+                })
+            })
+            .collect();
+        json!({
+            "state": inner.phase,
+            "target": {
+                "sessionId": inner.target.session_id,
+                "name": inner.target.name,
+                "pid": inner.target.pid,
+            },
+            "sink": {
+                "node": inner.sink.node,
+                "target": inner.sink.target,
+                "serial": inner.sink.serial,
+            },
+            "run": inner.run,
+            "journal": inner.journal_dir.display().to_string(),
+            "startedAt": inner.started_at,
+            "error": Self::error_of(&inner),
+            "tracks": tracks,
+        })
+    }
+
+    fn error_of(inner: &Inner) -> Option<String> {
+        inner.tracks.iter().find_map(|track| track.reason.clone())
+    }
+}
+
+/// `live start {json}` on the IPC line.
+#[derive(Debug, Deserialize)]
+pub struct LiveStartRequest {
+    /// `sessionId` or the session name shown by `diktor live targets`.
+    pub to: String,
+    #[serde(default)]
+    pub mic: Option<String>,
+    #[serde(default)]
+    pub sink: Option<String>,
+}
+
+/// Appends one finalized segment; empty text writes nothing and delivers
+/// nothing. This is the only way transcript text reaches the journal.
+pub fn append_segment(
+    journal: &Mutex<LiveJournal>,
+    channel: LiveChannel,
+    text: &str,
+    state: &LiveState,
+) -> anyhow::Result<Option<LiveJournalRecord>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let record = lock(journal).append_text(channel, text)?;
+    state.note_segment(channel, record.ts);
+    log::info!(
+        "Live {channel:?} segment {}: {} chars",
+        record.seq,
+        text.chars().count()
+    );
+    Ok(Some(record))
+}
+
+/// Feed about 1.5 s of silence and finalize the throwaway segment, so the
+/// first real segment does not pay cold shader compilation.
+pub fn warmup(
+    session: &mut Session,
+    run: &RunOptions,
+    stream: &StreamOptions,
+) -> anyhow::Result<()> {
+    let mut probe = session.stream(run, stream)?;
+    let silence = vec![0.0_f32; WARMUP_FRAME];
+    for _ in 0..(WARMUP_MS / 30) {
+        probe.feed(&silence)?;
+    }
+    probe.finalize()?;
+    Ok(())
+}
+
+/// One track's worker: its own model, its own queue, its own segment state.
+struct TrackWorker {
+    channel: LiveChannel,
+    queue: Arc<FrameQueue>,
+    journal: Arc<Mutex<LiveJournal>>,
+    state: Arc<LiveState>,
+    stop: Arc<AtomicBool>,
+    model_path: PathBuf,
+    backend: Backend,
+    language: String,
+}
+
+impl TrackWorker {
+    fn run(self) {
+        let channel = self.channel;
+        if let Err(error) = self.run_streams() {
+            self.state.track_failed(channel, &format!("{error:#}"));
+            if let Err(error) = lock(&self.journal).append_gap(channel, "track_failed") {
+                log::error!("Live {channel:?} gap not journaled: {error}");
+            }
+        }
+    }
+
+    fn run_streams(&self) -> anyhow::Result<()> {
+        let channel = self.channel;
+        let began = Instant::now();
+        let model = Model::load_with(
+            &self.model_path,
+            &ModelOptions {
+                backend: self.backend,
+                device: None,
+            },
+        )?;
+        let caps = model.capabilities();
+        anyhow::ensure!(
+            caps.supports_streaming,
+            transcribe_cpp::Error::NotImplemented("Model has no live stream".into())
+        );
+        let run = RunOptions {
+            language: voice_language(&self.language, &caps.languages)?,
+            task: Task::Transcribe,
+            ..Default::default()
+        };
+        log::info!(
+            "Live {channel:?} model loaded in {:?} (backend {})",
+            began.elapsed(),
+            model.backend()
+        );
+        let mut session = model.session()?;
+        let stream_options = StreamOptions::default();
+        warmup(&mut session, &run, &stream_options)?;
+        // Audio captured during the warmup is stale by now.
+        self.queue.clear();
+        let mut reported_drops = self.queue.dropped();
+        let mut detector = SegmentDetector::new();
+        self.state.track_ready(channel);
+        loop {
+            let mut stream = session.stream(&run, &stream_options)?;
+            let mut closed = false;
+            loop {
+                if self.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(frame) = self.queue.pop_timeout(Duration::from_millis(50)) else {
+                    account_drops(
+                        &self.queue,
+                        &self.journal,
+                        &self.state,
+                        channel,
+                        &mut reported_drops,
+                    );
+                    continue;
+                };
+                account_drops(
+                    &self.queue,
+                    &self.journal,
+                    &self.state,
+                    channel,
+                    &mut reported_drops,
+                );
+                stream.feed(&frame)?;
+                self.state.note_text(channel, &stream.text().full);
+                if detector.observe(&frame) == SegmentEnd::Close {
+                    stream.finalize()?;
+                    append_segment(&self.journal, channel, &stream.text().full, &self.state)?;
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                // Stop: flush the segment being decoded, then leave.
+                stream.finalize()?;
+                append_segment(&self.journal, channel, &stream.text().full, &self.state)?;
+                return Ok(());
+            }
+            detector.next_segment();
+        }
+    }
+}
+
+/// A backlog is captured loss: journal one `gap`, never transcript text.
+fn account_drops(
+    queue: &FrameQueue,
+    journal: &Mutex<LiveJournal>,
+    state: &LiveState,
+    channel: LiveChannel,
+    reported: &mut u64,
+) {
+    let dropped = queue.dropped();
+    if dropped <= *reported {
+        return;
+    }
+    state.note_dropped(channel, dropped);
+    if let Err(error) = lock(journal).append_gap(channel, "backlog") {
+        log::error!("Live {channel:?} gap not journaled: {error}");
+    }
+    *reported = dropped;
+}
+
+fn health_loop(
+    state: Arc<LiveState>,
+    stop: Arc<AtomicBool>,
+    capture: Arc<SystemCapture>,
+    journal: Arc<Mutex<LiveJournal>>,
+    audio: Arc<VoiceAudio>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        // Sleep in short steps so a stop joins this thread quickly.
+        let steps = (HEALTH_POLL.as_millis() / 100).max(1);
+        for _ in 0..steps {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if state.track_health(LiveChannel::System) != TrackHealth::Failed {
+            if let Err(reason) = capture.check_health() {
+                log::warn!("Live system audio lost: {reason}");
+                capture.fail();
+                state.track_failed(LiveChannel::System, &reason);
+                if let Err(error) = lock(&journal).append_gap(LiveChannel::System, &reason) {
+                    log::error!("Live system gap not journaled: {error}");
+                }
+            }
+        }
+        if state.track_health(LiveChannel::Mic) != TrackHealth::Failed
+            && !audio.voice_capture_healthy()
+        {
+            state.track_failed(LiveChannel::Mic, "microphone_lost");
+        }
+        if state.all_failed() {
+            return;
+        }
+    }
+}
+
+/// One running live session: two track workers, the system child and the
+/// health poll. Dropping it stops everything and reaps the child.
+pub struct LiveRun {
+    pub state: Arc<LiveState>,
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+    health: Option<JoinHandle<()>>,
+    capture: Option<Arc<SystemCapture>>,
+    queues: Vec<Arc<FrameQueue>>,
+    audio: Arc<VoiceAudio>,
+    route: Arc<VoiceRoute>,
+    guard: Arc<ModeGuard>,
+    stopped: bool,
+}
+
+impl LiveRun {
+    /// Finalize both segments, close both journals, reap the child, close the
+    /// microphone and release the microphone to the other mode.
+    pub fn shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.stop.store(true, Ordering::Release);
+        for queue in &self.queues {
+            queue.close();
+        }
+        self.route.attach_live(None);
+        self.audio.cancel_recording();
+        // The health poll exits within 100 ms, before the child is killed.
+        if let Some(health) = self.health.take() {
+            let _ = health.join();
+        }
+        if let Some(capture) = self.capture.take() {
+            capture.stop();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.guard.release(Mode::Live);
+        log::info!("Live run stopped");
+    }
+}
+
+impl Drop for LiveRun {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// The daemon's one live slot. Start is idempotent, stop is idempotent.
+pub struct LiveManager {
+    config: Config,
+    route: Arc<VoiceRoute>,
+    guard: Arc<ModeGuard>,
+    wav: Option<WavInput>,
+    /// The dictation model. Live never uses it, but must not load its two
+    /// models while the daemon is still loading that one: three concurrent
+    /// Vulkan model loads kill the process (`vkCreateFence: Invalid device`).
+    dictation_model: Arc<crate::engine::Transcriber>,
+    /// Serializes start so two calls cannot open two runs.
+    starting: Mutex<()>,
+    run: Mutex<Option<LiveRun>>,
+}
+
+impl LiveManager {
+    pub fn new(
+        config: Config,
+        route: Arc<VoiceRoute>,
+        guard: Arc<ModeGuard>,
+        wav: Option<WavInput>,
+        dictation_model: Arc<crate::engine::Transcriber>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            route,
+            guard,
+            wav,
+            dictation_model,
+            starting: Mutex::new(()),
+            run: Mutex::new(None),
+        })
+    }
+
+    /// Start, or return the running run when the call is a repeat. Refused
+    /// while dictation owns the microphone. Returns once both warmups have
+    /// finished, so a visible failure never looks like a running run.
+    pub fn start(&self, request: &LiveStartRequest) -> anyhow::Result<Value> {
+        let _starting = lock(&self.starting);
+        if let Some(run) = lock(&self.run).as_ref() {
+            let target = resolve_session(&request.to)?;
+            anyhow::ensure!(
+                run.state.session_id() == target.session_id,
+                "live уже запущен для другой сессии: сначала `diktor live stop`"
+            );
+            return Ok(run.state.status_json());
+        }
+        // Checked before anything else is resolved or opened: dictation owns
+        // the microphone, live must not even look for a sink.
+        self.guard
+            .acquire(Mode::Live)
+            .map_err(|reason| anyhow::anyhow!(reason))?;
+        match self.start_run(request) {
+            Ok(state) => Ok(state),
+            Err(error) => {
+                self.guard.release(Mode::Live);
+                Err(error)
+            }
+        }
+    }
+
+    fn start_run(&self, request: &LiveStartRequest) -> anyhow::Result<Value> {
+        let target = resolve_session(&request.to)?;
+        let run = self.spawn_run(target, request)?;
+        let state = Arc::clone(&run.state);
+        let stop = Arc::clone(&run.stop);
+        *lock(&self.run) = Some(run);
+        let deadline = Instant::now() + START_TIMEOUT;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                let _ = self.stop();
+                anyhow::bail!("live остановлен во время запуска");
+            }
+            match state.phase() {
+                "listening" | "degraded" => return Ok(state.status_json()),
+                "error" => {
+                    let reason = state.error().unwrap_or_else(|| "live failed".into());
+                    let _ = self.stop();
+                    anyhow::bail!("{reason}");
+                }
+                _ => {}
+            }
+            if Instant::now() > deadline {
+                let _ = self.stop();
+                anyhow::bail!("live не вышел в listening за {START_TIMEOUT:?}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Stop the run and return its last state (`off` when none ran).
+    pub fn stop(&self) -> Value {
+        let run = lock(&self.run).take();
+        match run {
+            Some(mut run) => {
+                let state = Arc::clone(&run.state);
+                run.shutdown();
+                state.status_json()
+            }
+            None => json!({ "state": "off", "tracks": [] }),
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        match lock(&self.run).as_ref() {
+            Some(run) => run.state.status_json(),
+            None => json!({ "state": "off", "tracks": [] }),
+        }
+    }
+
+    fn spawn_run(&self, target: LiveTarget, request: &LiveStartRequest) -> anyhow::Result<LiveRun> {
+        let mic = request
+            .mic
+            .as_ref()
+            .map(|mic| mic.trim().to_string())
+            .filter(|mic| !mic.is_empty())
+            .or_else(|| self.config.input_device());
+        let sink_requested = request
+            .sink
+            .as_ref()
+            .map(|sink| sink.trim().to_string())
+            .filter(|sink| !sink.is_empty())
+            .unwrap_or_else(|| self.config.live.sink.clone());
+        let system_target = capture::resolve_target(&sink_requested)?;
+        let model_path = self.config.model_path()?;
+        let backend = self.config.backend()?;
+        let vad_model = self.config.vad_model()?;
+        wait_for_model_idle(&self.dictation_model, START_TIMEOUT)?;
+        let root = self.config.live.journal_root();
+        let started_at = now_ms();
+        let run_name = format!("{started_at}-{}", std::process::id());
+        let journal = Arc::new(Mutex::new(LiveJournal::open(&root, &run_name)?));
+        let journal_dir = lock(&journal).directory().to_path_buf();
+        let state = Arc::new(LiveState::new(
+            target,
+            system_target.clone(),
+            journal_dir,
+            run_name.clone(),
+        ));
+        let system_queue = FrameQueue::new(QUEUE_CAPACITY);
+        let capture = SystemCapture::spawn(system_target.clone(), Arc::clone(&system_queue))?;
+        let capture = Arc::new(capture);
+
+        let mic_queue = FrameQueue::new(QUEUE_CAPACITY);
+        let audio = Arc::new(VoiceAudio::new(
+            mic,
+            self.wav.clone(),
+            vad_model,
+            Arc::clone(&self.route),
+        ));
+        self.route.attach_live(Some(Arc::clone(&mic_queue)));
+        let opened = (|| -> anyhow::Result<()> {
+            audio.check_input()?;
+            let ready = audio.start_voice_recording().map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                ready.wait_timeout(Duration::from_secs(5)),
+                "microphone delivered no samples within 5 s"
+            );
+            Ok(())
+        })();
+        if let Err(error) = opened {
+            self.route.attach_live(None);
+            return Err(error);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for (channel, queue) in [
+            (LiveChannel::Mic, Arc::clone(&mic_queue)),
+            (LiveChannel::System, Arc::clone(&system_queue)),
+        ] {
+            let queue = Arc::clone(&queue);
+            let journal = Arc::clone(&journal);
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            let model_path = model_path.clone();
+            let language = self.config.language.clone();
+            workers.push(std::thread::spawn(move || {
+                TrackWorker {
+                    channel,
+                    queue,
+                    journal,
+                    state,
+                    stop,
+                    model_path,
+                    backend,
+                    language,
+                }
+                .run();
+            }));
+        }
+        let health = {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            let capture = Arc::clone(&capture);
+            let journal = Arc::clone(&journal);
+            let audio = Arc::clone(&audio);
+            std::thread::spawn(move || health_loop(state, stop, capture, journal, audio))
+        };
+        log::info!(
+            "Live run {run_name}: target {} ({}), sink {}",
+            state.target_name(),
+            state.session_id(),
+            system_target.node
+        );
+        Ok(LiveRun {
+            state,
+            stop,
+            workers,
+            health: Some(health),
+            capture: Some(capture),
+            queues: vec![mic_queue, system_queue],
+            audio,
+            route: Arc::clone(&self.route),
+            guard: Arc::clone(&self.guard),
+            stopped: false,
+        })
+    }
+}
+
+impl LiveState {
+    fn target_name(&self) -> String {
+        lock(&self.inner).target.name.clone()
+    }
+}
+
+/// Three concurrent Vulkan model loads kill the loader (`vkCreateFence:
+/// Invalid device`), so live waits for the daemon's own model load to finish
+/// before it loads its two. A failed dictation load is not waited on.
+fn wait_for_model_idle(
+    transcriber: &crate::engine::Transcriber,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    wait_until_loaded(|| transcriber.model_state(), timeout)
+}
+
+fn wait_until_loaded(mut state: impl FnMut() -> String, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    while state() == "loading" {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the dictation model is still loading after {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// `--to` is a `sessionId` or a session name from `diktor live targets`.
+fn resolve_session(selector: &str) -> anyhow::Result<LiveTarget> {
+    let selector = selector.trim();
+    anyhow::ensure!(!selector.is_empty(), "--to: нужен sessionId или имя сессии");
+    let targets = registry::targets()?;
+    if let Some(target) = targets.iter().find(|target| target.session_id == selector) {
+        return Ok(target.clone());
+    }
+    let named: Vec<&LiveTarget> = targets
+        .iter()
+        .filter(|target| target.name == selector)
+        .collect();
+    match named.as_slice() {
+        [target] => Ok((*target).clone()),
+        [] => anyhow::bail!("сессия {selector:?} не найдена (см. `diktor live targets`)"),
+        _ => anyhow::bail!("имя {selector:?} подходит нескольким сессиям; укажите sessionId"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: usize = capture::SAMPLE_RATE / 100; // 10 ms
+
+    fn frame(amplitude: f32) -> Vec<f32> {
+        vec![amplitude; FRAME]
+    }
+
+    /// One second of a frame shape with the given RMS.
+    fn feed(detector: &mut SegmentDetector, amplitude: f32, frames: usize) -> Option<usize> {
+        for _ in 0..frames {
+            if detector.observe(&frame(amplitude)) == SegmentEnd::Close {
+                return Some(detector.segment_ms());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_cut_lands_after_300ms_of_low_energy_and_never_before_1_8s() {
+        let mut detector = SegmentDetector::new();
+        // Speech loud enough to set the peak.
+        assert_eq!(feed(&mut detector, 0.5, 180), None, "1.8 s of speech");
+        // 290 ms of silence is not a cut.
+        assert_eq!(feed(&mut detector, 0.0, 29), None);
+        // The 300th silent millisecond closes the segment.
+        assert_eq!(feed(&mut detector, 0.0, 1), Some(2100));
+        detector.next_segment();
+        // A short phrase followed by silence waits for the 1.8 s floor.
+        let mut short = SegmentDetector::new();
+        feed(&mut short, 0.5, 100); // 1 s
+        assert_eq!(feed(&mut short, 0.0, 79), None, "1.79 s, no cut");
+        assert_eq!(feed(&mut short, 0.0, 1), Some(1800));
+    }
+
+    #[test]
+    fn the_60s_cap_closes_pause_free_speech() {
+        let mut detector = SegmentDetector::new();
+        assert_eq!(feed(&mut detector, 0.5, 5_999), None, "59.99 s");
+        assert_eq!(feed(&mut detector, 0.5, 1), Some(60_000));
+        detector.next_segment();
+        // The next frame starts a new segment.
+        assert_eq!(detector.observe(&frame(0.5)), SegmentEnd::Continue);
+        assert_eq!(detector.segment_ms(), 10);
+    }
+
+    #[test]
+    fn frames_of_any_size_are_measured_in_10ms_windows() {
+        let thirty = |amplitude: f32| vec![amplitude; FRAME * 3];
+        let mut detector = SegmentDetector::new();
+        // The microphone path delivers 30 ms frames: 60 of them are 1.8 s.
+        for _ in 0..60 {
+            assert_eq!(detector.observe(&thirty(0.5)), SegmentEnd::Continue);
+        }
+        // 9 x 30 ms = 270 ms of silence, then the 300th millisecond closes it.
+        for _ in 0..9 {
+            assert_eq!(detector.observe(&thirty(0.0)), SegmentEnd::Continue);
+        }
+        assert_eq!(detector.observe(&thirty(0.0)), SegmentEnd::Close);
+        assert_eq!(detector.segment_ms(), 2_100);
+    }
+
+    #[test]
+    fn an_idle_track_journals_nothing() {
+        let root = std::env::temp_dir().join(format!("diktor-live-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let journal = Mutex::new(LiveJournal::open(&root, "1-2").unwrap());
+        let sink = SystemTarget {
+            target: "sink".into(),
+            serial: Some(1),
+            node: "sink".into(),
+        };
+        let target = LiveTarget {
+            session_id: "s".into(),
+            name: "n".into(),
+            name_source: crate::live::target::NameSource::User,
+            cwd: "/".into(),
+            status: "idle".into(),
+            pid: 1,
+            updated_at: 0,
+            socket: "/run/x.sock".into(),
+            user_named: true,
+        };
+        let state = LiveState::new(target, sink, root.clone(), "1-2".into());
+        assert_eq!(
+            append_segment(&journal, LiveChannel::Mic, "", &state).unwrap(),
+            None
+        );
+        assert_eq!(
+            append_segment(&journal, LiveChannel::System, "   \n", &state).unwrap(),
+            None
+        );
+        let directory = lock(&journal).directory().to_path_buf();
+        // No append, no file: an idle track leaves no records at all.
+        for channel in LiveChannel::ALL {
+            let path = directory.join(channel.file_name());
+            assert!(!path.exists(), "{} must not exist", path.display());
+        }
+        // A real segment is exactly one record.
+        let record = append_segment(&journal, LiveChannel::Mic, " привет мир ", &state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.text.as_deref(), Some("привет мир"));
+        assert_eq!(record.channel, LiveChannel::Mic);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_waits_for_a_model_load_in_progress() {
+        let mut calls = 0;
+        assert!(wait_until_loaded(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    "loading".into()
+                } else {
+                    "ready".into()
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .is_ok());
+        assert_eq!(calls, 3);
+        let error = wait_until_loaded(|| "loading".into(), Duration::from_millis(20)).unwrap_err();
+        assert!(error.to_string().contains("still loading"), "{error}");
+    }
+
+    #[test]
+    fn live_is_refused_while_dictation_owns_the_microphone() {
+        let guard = Arc::new(ModeGuard::default());
+        guard.acquire(Mode::Dictation).unwrap();
+        let route = Arc::new(VoiceRoute::default());
+        let transcriber = crate::engine::Transcriber::new(
+            PathBuf::from("/nonexistent/model.gguf"),
+            Backend::Cpu,
+            "auto".into(),
+            Arc::clone(&route),
+        );
+        let manager = LiveManager::new(
+            Config::default(),
+            route,
+            Arc::clone(&guard),
+            None,
+            transcriber,
+        );
+        let error = manager
+            .start(&LiveStartRequest {
+                to: "whatever".into(),
+                mic: None,
+                sink: None,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("идёт диктовка"), "{error}");
+        assert_eq!(guard.owner(), Some(Mode::Dictation));
+        // Nothing was spawned: the run slot is still empty.
+        assert_eq!(manager.status()["state"], "off");
+    }
+
+    #[test]
+    fn the_session_selector_accepts_an_id_and_a_unique_name() {
+        // No registry is injected: the real one may be empty in CI, so the
+        // shape is checked on the error path only.
+        let empty = resolve_session("no-such-session-42");
+        assert!(empty.is_err());
+        assert!(resolve_session("   ").is_err());
+    }
+}

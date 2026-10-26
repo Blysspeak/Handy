@@ -11,11 +11,10 @@
 //! file. A malformed line anywhere else is still an error, because appending
 //! never rewrites earlier lines.
 //!
-//! Rotation is deferred by the spec, so every record of this first slice
-//! carries `segment: 0`. Retention is **not implemented yet**: nothing here
-//! deletes old runs under `<root>/live`.
-// The journal is exercised by tests until the live run wires it to capture and
-// delivery; in the current binary it has no caller yet.
+//! Rotation is deferred by the spec, so every record of this slice carries
+//! `segment: 0`. Retention is **not implemented yet**: nothing here deletes
+//! old runs under `<root>/live`. The live runner appends one `text` record per
+//! finalized segment and one `gap` per captured loss.
 #![cfg_attr(not(test), allow(dead_code))]
 use crate::journal::now_ms;
 use serde::{Deserialize, Serialize};
@@ -33,10 +32,20 @@ pub enum LiveChannel {
 }
 
 impl LiveChannel {
+    pub const ALL: [Self; 2] = [Self::Mic, Self::System];
+
     pub fn file_name(self) -> &'static str {
         match self {
             Self::Mic => "mic.jsonl",
             Self::System => "system.jsonl",
+        }
+    }
+
+    /// Position in the run's two-track arrays.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Mic => 0,
+            Self::System => 1,
         }
     }
 }

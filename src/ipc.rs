@@ -60,8 +60,18 @@ pub fn serve(listener: UnixListener, handle: impl Fn(&str) -> Value + Send + Syn
 
 /// One request to the running daemon; `Err` when none answers.
 pub fn request(path: &Path, command: &str) -> anyhow::Result<Value> {
+    request_with_timeout(path, command, Duration::from_secs(5))
+}
+
+/// A request whose handler is slow by design (`live start` loads two models
+/// and warms them up).
+pub fn request_with_timeout(
+    path: &Path,
+    command: &str,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
     let stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut writer = &stream;
     writeln!(writer, "{command}")?;

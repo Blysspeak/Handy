@@ -153,6 +153,30 @@ enum LiveAction {
         #[arg(long, required = true)]
         json: bool,
     },
+    /// Start live into one Claude session; a repeat call is idempotent.
+    Start {
+        /// Session ID or name from `diktor live targets`.
+        #[arg(long = "to", value_name = "SESSION")]
+        to: String,
+        /// Microphone name from `diktor devices` (default: `input_device`).
+        #[arg(long)]
+        mic: Option<String>,
+        /// Sink node name or `object.serial` (default: `[live] sink`).
+        #[arg(long)]
+        sink: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop live, finalize both segments and reap the capture child.
+    Stop {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Live state, per-track health, target and sessionId.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -288,13 +312,15 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
     let vad_model = config.vad_model()?;
     let backend = config.backend()?;
     let route = Arc::new(engine::VoiceRoute::default());
+    // One microphone: live and dictation take it one at a time.
+    let mode = Arc::new(live::mode::ModeGuard::default());
     let wav = input_wav
         .as_deref()
         .map(audio::WavInput::load)
         .transpose()?;
     let audio = Arc::new(audio::VoiceAudio::new(
         config.input_device(),
-        wav,
+        wav.clone(),
         vad_model,
         Arc::clone(&route),
     ));
@@ -350,10 +376,19 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                 None => text,
             }
         })),
+        Arc::clone(&mode),
     );
     manager.initialize();
+    let live = live::runner::LiveManager::new(
+        config.clone(),
+        Arc::clone(&route),
+        Arc::clone(&mode),
+        wav,
+        Arc::clone(&transcriber),
+    );
 
     let server_manager = Arc::clone(&manager);
+    let server_live = Arc::clone(&live);
     std::thread::spawn(move || {
         ipc::serve(listener, move |request| {
             let voice = |manager: &voice_session::VoiceSessionManager| {
@@ -363,10 +398,12 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                     .unwrap_or(json!("off"))
             };
             match request {
-                "toggle" => {
-                    server_manager.toggle();
-                    json!({ "ok": true, "voice": voice(&server_manager) })
-                }
+                "toggle" => match server_manager.toggle() {
+                    Ok(()) => json!({ "ok": true, "voice": voice(&server_manager) }),
+                    Err(error) => {
+                        json!({ "ok": false, "error": error, "voice": voice(&server_manager) })
+                    }
+                },
                 "off" => {
                     server_manager.stop();
                     json!({ "ok": true, "voice": voice(&server_manager) })
@@ -396,6 +433,7 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                     "ok": true,
                     "pid": std::process::id(),
                     "voice": voice(&server_manager),
+                    "live": server_live.status()["state"],
                     "model": transcriber.model_state(),
                     "model_path": transcriber.model_path().display().to_string(),
                     "language": transcriber.language(),
@@ -418,6 +456,22 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                     server_manager.refresh_bar(server_manager.snapshot().as_ref());
                     json!({ "ok": true })
                 }
+                live if live.starts_with("live start") => {
+                    let payload = live.trim_start_matches("live start").trim();
+                    let started = serde_json::from_str::<live::runner::LiveStartRequest>(payload)
+                        .map_err(|error| format!("live start: {error}"))
+                        .and_then(|request| {
+                            server_live
+                                .start(&request)
+                                .map_err(|error| format!("{error:#}"))
+                        });
+                    match started {
+                        Ok(state) => json!({ "ok": true, "live": state }),
+                        Err(error) => json!({ "ok": false, "error": error }),
+                    }
+                }
+                "live stop" => json!({ "ok": true, "live": server_live.stop() }),
+                "live status" => json!({ "ok": true, "live": server_live.status() }),
                 other => json!({ "ok": false, "error": format!("unknown request {other:?}") }),
             }
         })
@@ -430,6 +484,8 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
     if let Some(signal) = signals.forever().next() {
         log::info!("Signal {signal}: stopping");
     }
+    // Live first: it owns the microphone and its capture child.
+    let _ = live.stop();
     manager.shutdown();
     let _ = std::fs::remove_file(&socket);
     Ok(ExitCode::SUCCESS)
@@ -464,6 +520,7 @@ fn status() -> anyhow::Result<ExitCode> {
     };
     println!("daemon: running, pid {}", text("pid"));
     println!("voice: {}", text("voice"));
+    println!("live: {}", text("live"));
     println!("model: {} ({})", text("model"), text("model_path"));
     println!("language: {}", text("language"));
     println!("rss: {} kB", text("rss_kb"));
@@ -798,7 +855,7 @@ fn devices() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `diktor live targets|sinks`: listing only, never a socket connect or write.
+/// `diktor live targets|sinks|start|stop|status`.
 fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
     match action {
         LiveAction::Targets { json: _ } => {
@@ -809,6 +866,94 @@ fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
             let sinks = live::sinks::sinks()?;
             println!("{}", serde_json::to_string(&sinks)?);
         }
+        LiveAction::Start {
+            to,
+            mic,
+            sink,
+            json,
+        } => {
+            let request = json!({ "to": to, "mic": mic, "sink": sink });
+            let reply = ipc::request_with_timeout(
+                &socket()?,
+                &format!("live start {request}"),
+                live::runner::START_TIMEOUT + std::time::Duration::from_secs(10),
+            )
+            .map_err(not_running)?;
+            if reply["ok"].as_bool() != Some(true) {
+                eprintln!(
+                    "diktor: {}",
+                    reply["error"].as_str().unwrap_or("live не запустился")
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            print_live(&reply["live"], json);
+        }
+        LiveAction::Stop { json } => {
+            // Finalizing both open segments can outlast the default timeout.
+            let reply = ipc::request_with_timeout(
+                &socket()?,
+                "live stop",
+                std::time::Duration::from_secs(30),
+            )
+            .map_err(not_running)?;
+            print_live(&reply["live"], json);
+        }
+        LiveAction::Status { json } => {
+            let reply = match ipc::request(&socket()?, "live status") {
+                Ok(reply) => reply,
+                Err(error) => {
+                    println!("live: off (daemon: {error})");
+                    return Ok(ExitCode::FAILURE);
+                }
+            };
+            print_live(&reply["live"], json);
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn print_live(live: &Value, json: bool) {
+    if json {
+        println!("{live}");
+        return;
+    }
+    let text = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        Value::Null => "-".into(),
+        other => other.to_string(),
+    };
+    let state = text(&live["state"]);
+    if state == "off" {
+        println!("live: off");
+        return;
+    }
+    println!("live: {state}");
+    println!(
+        "target: {} ({})",
+        text(&live["target"]["name"]),
+        text(&live["target"]["sessionId"])
+    );
+    println!(
+        "sink: {} (serial {})",
+        text(&live["sink"]["node"]),
+        text(&live["sink"]["serial"])
+    );
+    for track in live["tracks"].as_array().into_iter().flatten() {
+        println!(
+            "{}: {} · dropped {} · last segment {}",
+            text(&track["channel"]),
+            text(&track["health"]),
+            text(&track["dropped"]),
+            text(&track["lastSegmentTs"])
+        );
+        if let Some(last) = track["last"].as_str().filter(|last| !last.is_empty()) {
+            println!("  {last}");
+        }
+    }
+    if let Some(error) = live["error"].as_str() {
+        println!("error: {error}");
+    }
+    if let Some(journal) = live["journal"].as_str() {
+        println!("journal: {journal}");
+    }
 }
