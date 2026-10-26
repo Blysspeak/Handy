@@ -48,7 +48,7 @@ pub const SYSTEM_MARKER: &str = "[собеседник]";
 /// Proactive rule lines, verbatim from the spec's Data layer.
 pub const OFF_RULE: &str = "diktor: proactive=off. Read this batch and stay silent until asked.";
 pub const SILENT_RULE: &str = "diktor: proactive=silent. Do not answer this batch.";
-pub const INVITE_RULE: &str = "diktor: proactive=invite. Answer in 1-2 lines only if a direct question is unanswered for about 10 s, a date, number or promise contradicts this run, or the answer is in the project context. Otherwise stay silent. Never while the owner is speaking.";
+pub const INVITE_RULE: &str = "diktor: proactive=invite. Speak only if a question is unanswered, a fact contradicts this run, or you know the answer. 1-2 lines; never while the owner speaks.";
 
 /// How much the receiving session may say on its own (`../specs/live-mode.md`
 /// use case 9). Diktor chooses and carries the directive; the receiving
@@ -417,7 +417,7 @@ fn envelope_at(
     ended: &str,
 ) -> String {
     let mut text =
-        String::from("<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\">\n");
+        String::from("<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\" from-mode=\"bypass\">\n");
     text.push_str(&format!(
         "diktor: живой транскрипт {started}–{ended} · proactive={}\n",
         proactive.as_str()
@@ -596,12 +596,12 @@ mod tests {
             record(2, LiveChannel::System, "а что с бюджетом?", 45_069_000),
             record(3, LiveChannel::Mic, "и ещё вопрос", 45_087_000),
         ];
-        let expected = "<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\">\n\
+        let expected = "<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\" from-mode=\"bypass\">\n\
 diktor: живой транскрипт 12:31:07–12:31:27 · proactive=invite\n\
 [я] нужен рефакторинг до пятницы\n\
 [собеседник] а что с бюджетом?\n\
 [я] и ещё вопрос\n\
-diktor: proactive=invite. Answer in 1-2 lines only if a direct question is unanswered for about 10 s, a date, number or promise contradicts this run, or the answer is in the project context. Otherwise stay silent. Never while the owner is speaking.\n\
+diktor: proactive=invite. Speak only if a question is unanswered, a fact contradicts this run, or you know the answer. 1-2 lines; never while the owner speaks.\n\
 </cross-session-message>";
         assert_eq!(
             envelope_at(&records, ProactiveState::Invite, "12:31:07", "12:31:27"),
@@ -787,7 +787,7 @@ diktor: proactive=invite. Answer in 1-2 lines only if a direct question is unans
         assert_eq!(user["type"], "user");
         let content = user["message"]["content"].as_str().unwrap();
         assert!(content.starts_with(
-            "<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\">\n"
+            "<cross-session-message from=\"diktor-live\" from-name=\"diktor-live\" from-mode=\"bypass\">\n"
         ));
         assert!(content.contains("[я] привет"));
         assert!(content.ends_with("</cross-session-message>"));
