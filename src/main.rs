@@ -8,6 +8,7 @@ mod config;
 mod engine;
 mod fuzzy;
 mod glossary;
+mod hotkeys;
 mod ipc;
 mod journal;
 mod live;
@@ -130,10 +131,22 @@ enum Command {
         #[arg(value_parser = ["open", "close", "toggle"], default_value = "toggle")]
         action: String,
     },
-    /// Live mode: Claude Code session targets and PipeWire sinks.
+    /// Live mode: Claude Code session targets, PipeWire sinks and copying.
     Live {
         #[command(subcommand)]
         action: LiveAction,
+    },
+    /// The Hyprland binding that starts dictation; read-only.
+    Hotkeys {
+        /// One JSON document for the panel.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Where the next dictation run delivers: the focused window (default) or
+    /// one Claude session over the inbox socket.
+    Dictation {
+        #[command(subcommand)]
+        action: DictationAction,
     },
     /// Input device names accepted by `input_device` in the config.
     Devices,
@@ -176,6 +189,22 @@ enum LiveAction {
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Copy the transcript tail no session received to the clipboard; works
+    /// while the daemon is dead and does not move the delivery cursor.
+    Copy,
+}
+
+#[derive(Subcommand)]
+enum DictationAction {
+    /// Choose the next run's delivery. The choice is per run: the run reads
+    /// it at start, and nothing is remembered after that run.
+    Delivery {
+        #[arg(long, value_parser = ["window", "session"])]
+        mode: String,
+        /// `sessionId` from `diktor live targets`; required for `session`.
+        #[arg(long)]
+        target: Option<String>,
     },
 }
 
@@ -268,6 +297,8 @@ fn main() -> ExitCode {
         Command::Tts { action } => tts_command(action),
         Command::Panel { action } => panel(&action),
         Command::Live { action } => live_command(action),
+        Command::Hotkeys { json } => hotkeys_command(json),
+        Command::Dictation { action } => dictation_command(action),
         Command::Devices => devices(),
     };
     match result {
@@ -455,6 +486,17 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                     server_manager.reload_rescue();
                     server_manager.refresh_bar(server_manager.snapshot().as_ref());
                     json!({ "ok": true })
+                }
+                // The panel chose where the next dictation run delivers.
+                delivery if delivery.starts_with("dictation delivery") => {
+                    let payload = delivery.trim_start_matches("dictation delivery").trim();
+                    let result = serde_json::from_str::<voice_session::DictationChoice>(payload)
+                        .map_err(|error| format!("dictation delivery: {error}"))
+                        .and_then(|choice| server_manager.set_dictation_delivery(choice));
+                    match result {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(error) => json!({ "ok": false, "error": error }),
+                    }
                 }
                 live if live.starts_with("live start") => {
                     let payload = live.trim_start_matches("live start").trim();
@@ -908,8 +950,80 @@ fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
             };
             print_live(&reply["live"], json);
         }
+        LiveAction::Copy => {
+            // Directly on disk: a live rescue works with the daemon dead, and
+            // the cursor is read, never moved.
+            let config = Config::load(&config::config_path())?;
+            let Some(tail) = live::copy::newest_tail(&config.live.journal_root())? else {
+                eprintln!("diktor: live ещё не запускался — копировать нечего");
+                return Ok(ExitCode::FAILURE);
+            };
+            if tail.text.is_empty() {
+                // An empty clipboard, not an error: the panel's Copy button
+                // has nothing to copy after a successful delivery.
+                journal::copy_to_clipboard("").map_err(anyhow::Error::msg)?;
+                println!(
+                    "нечего копировать: всё из последнего запуска доставлено ({})",
+                    tail.directory.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            journal::copy_to_clipboard(&tail.text).map_err(anyhow::Error::msg)?;
+            println!(
+                "скопировано символов: {} (недоставленный хвост {})",
+                tail.text.chars().count(),
+                tail.directory.display()
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `diktor hotkeys --json`: the binding and its file, read-only. A missing
+/// file or binding is `binding: null` with the checked path and exit 0, so
+/// the panel can render "not found".
+fn hotkeys_command(json: bool) -> anyhow::Result<ExitCode> {
+    let found = hotkeys::scan();
+    if json {
+        println!("{}", serde_json::to_string(&found)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    match &found.binding {
+        Some(binding) => println!("{binding} ({})", found.file),
+        None => println!("не найдено: {}", found.file),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `diktor dictation delivery --mode window|session --target <sessionId>`.
+/// The daemon holds the choice for exactly one run.
+fn dictation_command(action: DictationAction) -> anyhow::Result<ExitCode> {
+    match action {
+        DictationAction::Delivery { mode, target } => {
+            let target = target
+                .map(|target| target.trim().to_string())
+                .filter(|target| !target.is_empty());
+            if mode == "session" && target.is_none() {
+                anyhow::bail!("выберите сессию: без неё диктовка в сессию не стартует");
+            }
+            let target = if mode == "session" { target } else { None };
+            let payload = json!({ "mode": mode, "target": target });
+            let reply = ipc::request(&socket()?, &format!("dictation delivery {payload}"))
+                .map_err(not_running)?;
+            if reply["ok"].as_bool() != Some(true) {
+                eprintln!(
+                    "diktor: {}",
+                    reply["error"].as_str().unwrap_or("отказ демона")
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            match target {
+                Some(id) => println!("диктовка: в сессию {id} (следующий запуск)"),
+                None => println!("диктовка: в окно (следующий запуск)"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn print_live(live: &Value, json: bool) {

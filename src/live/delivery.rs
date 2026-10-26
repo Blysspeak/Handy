@@ -345,6 +345,39 @@ fn write_cursor(directory: &Path, cursor: Cursor) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The text of `kind=text` records after the durable cursor, both channels in
+/// `seq` order. It backs `diktor live copy`: nothing is written, the cursor is
+/// only read, and a missing `delivery.json` means "nothing delivered yet".
+pub fn undelivered_text(directory: &Path) -> anyhow::Result<String> {
+    let cursor = read_cursor(directory)?;
+    let mut records = Vec::new();
+    for channel in LiveChannel::ALL {
+        let path = directory.join(channel.file_name());
+        if !path.exists() {
+            continue;
+        }
+        for record in journal::read(&path)? {
+            if record.kind != RecordKind::Text || record.seq <= cursor.get(channel) {
+                continue;
+            }
+            if record
+                .text
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+            {
+                records.push(record);
+            }
+        }
+    }
+    records.sort_by_key(|record| record.seq);
+    Ok(records
+        .iter()
+        .filter_map(|record| record.text.as_deref())
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
 /// The `peerToken` of the session's pid. The registry is written by Claude
 /// Code; `<pid>.<hash>.key` is the only file that carries the secret, and it
 /// is never logged or journaled.
@@ -399,6 +432,27 @@ pub fn send(binding: &Binding, token: &str, content: &str) -> anyhow::Result<()>
     writeln!(stream, "{user}")?;
     stream.flush()?;
     Ok(())
+}
+
+/// Send one already-built message into a resolved session, resolving its
+/// `peerToken` here. Dictation session delivery uses the same socket client
+/// and contract as a live batch; there is no second inbox implementation.
+pub fn send_to(target: &LiveTarget, sessions_dir: &Path, content: &str) -> anyhow::Result<()> {
+    let token = token_for(sessions_dir, target.pid)?;
+    send(&Binding::of(target), &token, content)
+}
+
+/// Dictation session mode: one batch of dictated text as one named peer
+/// message. The window path never builds this text; paste and Enter are
+/// untouched (`../specs/live-mode.md`, use case 8).
+pub fn dictation_envelope(text: &str) -> String {
+    format!(
+        "<cross-session-message from=\"diktor\" from-name=\"diktor\" from-mode=\"bypass\">\n\
+diktor: диктовка\n\
+{}\n\
+</cross-session-message>",
+        escape(text.trim())
+    )
 }
 
 /// The named envelope, with one line per finalized segment in `seq` order.
@@ -835,6 +889,78 @@ diktor: proactive=invite. Speak only if a question is unanswered, a fact contrad
             serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
                 .unwrap();
         assert_eq!(cursor.mic, 1);
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn the_copy_tail_is_the_text_after_each_channels_cursor() {
+        let directory = fixture("copy-tail");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal.append_text(LiveChannel::Mic, "один").unwrap();
+        journal.append_text(LiveChannel::System, "два").unwrap();
+        journal
+            .append_gap(LiveChannel::System, "sink_lost")
+            .unwrap();
+        journal.append_text(LiveChannel::Mic, "три").unwrap();
+        journal.append_text(LiveChannel::System, "четыре").unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        // No cursor yet: every text record, in seq order, gaps skipped.
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "один два три четыре");
+
+        // A cursor at 2 yields the text of 3 and 4 only.
+        fs::write(run_dir.join("delivery.json"), r#"{"mic":2,"system":2}"#).unwrap();
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "три четыре");
+
+        // The cursor is per channel: mic at 4 leaves only the system record.
+        fs::write(run_dir.join("delivery.json"), r#"{"mic":4,"system":2}"#).unwrap();
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "четыре");
+
+        // Nothing left is an empty string, not an error.
+        fs::write(run_dir.join("delivery.json"), r#"{"mic":4,"system":5}"#).unwrap();
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_dictation_envelope_is_one_named_peer_message() {
+        assert_eq!(
+            dictation_envelope("сделай commit <now>"),
+            "<cross-session-message from=\"diktor\" from-name=\"diktor\" from-mode=\"bypass\">\n\
+diktor: диктовка\n\
+сделай commit &lt;now>\n\
+</cross-session-message>"
+        );
+    }
+
+    #[test]
+    fn dictation_reaches_the_session_over_the_shared_client() {
+        let directory = fixture("dictation-send");
+        let sessions = fixture("dictation-send-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "dictation-token");
+        let socket = directory.join("session.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let target = target(&socket, pid);
+
+        send_to(&target, &sessions, &dictation_envelope("сделай commit")).unwrap();
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).unwrap();
+        let lines: Vec<&str> = received.lines().collect();
+        assert_eq!(lines.len(), 2, "{received}");
+        let auth: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(auth["type"], "auth");
+        assert_eq!(auth["token"], "dictation-token");
+        let user: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(user["type"], "user");
+        assert_eq!(
+            user["message"]["content"],
+            dictation_envelope("сделай commit")
+        );
         fs::remove_dir_all(directory).unwrap();
         fs::remove_dir_all(sessions).unwrap();
     }

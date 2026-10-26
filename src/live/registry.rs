@@ -76,6 +76,16 @@ pub fn targets() -> anyhow::Result<Vec<LiveTarget>> {
     targets_in(&sessions_dir())
 }
 
+/// Resolve the session the owner chose by its stable `sessionId`. A missing,
+/// dead or socketless row is a visible error naming the id; delivery never
+/// falls back to another session (`T-11`).
+pub fn resolve_in(directory: &Path, session_id: &str) -> anyhow::Result<LiveTarget> {
+    targets_in(directory)?
+        .into_iter()
+        .find(|target| target.session_id == session_id)
+        .ok_or_else(|| anyhow::anyhow!("сессия {session_id} не найдена (diktor live targets)"))
+}
+
 /// Parse and sort the registry in `directory`; a missing directory is an
 /// empty registry, not an error.
 pub fn targets_in(directory: &Path) -> anyhow::Result<Vec<LiveTarget>> {
@@ -230,5 +240,33 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&directory);
         assert!(targets_in(&directory).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_chosen_session_resolves_by_id_and_never_falls_back() {
+        let directory = fixture("registry-resolve");
+        let live = std::process::id();
+        write(
+            &directory,
+            &format!("{live}.json"),
+            &format!(
+                r#"{{"pid":{live},"sessionId":"chosen","cwd":"/w",
+                "messagingSocketPath":"/run/user/1000/chosen.sock"}}"#
+            ),
+        );
+        write(
+            &directory,
+            "dead.json",
+            r#"{"pid":2147483647,"sessionId":"gone",
+            "messagingSocketPath":"/run/user/1000/gone.sock"}"#,
+        );
+        let target = resolve_in(&directory, "chosen").unwrap();
+        assert_eq!(target.session_id, "chosen");
+        assert_eq!(target.pid, live);
+        // A session that closed after the choice was made is an error, not
+        // another session.
+        let error = resolve_in(&directory, "gone").unwrap_err().to_string();
+        assert!(error.contains("gone"), "{error}");
+        fs::remove_dir_all(directory).unwrap();
     }
 }
