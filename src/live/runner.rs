@@ -5,7 +5,8 @@
 //! journal, delivery into the bound session and the run's visible state.
 //!
 //! A finalized segment is journaled first and only then becomes eligible for
-//! delivery (`crate::live::delivery`).
+//! delivery (`crate::live::delivery`). The model's `<unk>` marker is not speech
+//! and is stripped before the record is written.
 //!
 //! One model per track: a stream leases its model for its whole life and a
 //! second stream on the same model returns `Error::Busy` (`E-03`). On this
@@ -542,6 +543,42 @@ pub struct LiveStartRequest {
     pub sink: Option<String>,
 }
 
+/// The model's marker for audio it could not map to a token. It is not speech,
+/// so it never reaches the journal, a delivered batch or the clipboard.
+const UNKNOWN_TOKEN: &str = "<unk>";
+
+/// Strips every `<unk>` marker (any case) together with the whitespace around
+/// it, leaving one space between the words on either side, then trims. Nothing
+/// else is touched: no other token, no punctuation, no bracket guessing.
+fn strip_unknown_token(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let token: Vec<char> = UNKNOWN_TOKEN.chars().collect();
+    let mut pieces: Vec<String> = Vec::new();
+    let mut piece = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let is_token = index + token.len() <= chars.len()
+            && chars[index..index + token.len()]
+                .iter()
+                .zip(&token)
+                .all(|(found, expected)| found.eq_ignore_ascii_case(expected));
+        if is_token {
+            pieces.push(std::mem::take(&mut piece));
+            index += token.len();
+        } else {
+            piece.push(chars[index]);
+            index += 1;
+        }
+    }
+    pieces.push(piece);
+    pieces
+        .iter()
+        .map(|piece| piece.trim())
+        .filter(|piece| !piece.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Appends one finalized segment; empty text writes nothing and delivers
 /// nothing. This is the only way transcript text reaches the journal.
 pub fn append_segment(
@@ -550,6 +587,7 @@ pub fn append_segment(
     text: &str,
     state: &LiveState,
 ) -> anyhow::Result<Option<LiveJournalRecord>> {
+    let text = strip_unknown_token(text);
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -1346,6 +1384,56 @@ mod tests {
             .unwrap();
         assert_eq!(record.text.as_deref(), Some("привет мир"));
         assert_eq!(record.channel, LiveChannel::Mic);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_unknown_token_never_reaches_the_journal() {
+        let root = std::env::temp_dir().join(format!("diktor-live-unk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let journal = Mutex::new(LiveJournal::open(&root, "1-2").unwrap());
+        let sink = SystemTarget {
+            target: "sink".into(),
+            serial: Some(1),
+            node: "sink".into(),
+        };
+        let target = LiveTarget {
+            session_id: "s".into(),
+            name: "n".into(),
+            name_source: crate::live::target::NameSource::User,
+            cwd: "/".into(),
+            status: "idle".into(),
+            pid: 1,
+            updated_at: 0,
+            socket: "/run/x.sock".into(),
+            user_named: true,
+        };
+        let state = LiveState::new(target, sink, root.clone(), "1-2".into());
+
+        let record = append_segment(
+            &journal,
+            LiveChannel::Mic,
+            "Остатки <unk> это продолжение",
+            &state,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.text.as_deref(), Some("Остатки это продолжение"));
+
+        // The case does not matter, and a trailing marker leaves no space.
+        let record = append_segment(&journal, LiveChannel::Mic, "конец фразы <UNK>", &state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.text.as_deref(), Some("конец фразы"));
+
+        // Only the marker: no phrase, so no record at all.
+        assert_eq!(
+            append_segment(&journal, LiveChannel::Mic, "<unk>", &state).unwrap(),
+            None
+        );
+        let directory = lock(&journal).directory().to_path_buf();
+        let records = crate::live::journal::read_channel(&directory, LiveChannel::Mic).unwrap();
+        assert_eq!(records.len(), 2, "{records:?}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
