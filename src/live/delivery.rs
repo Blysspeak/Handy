@@ -13,10 +13,10 @@
 //!
 //! The `peerToken` lives in the `<pid>.<hash>.key` file beside the session's
 //! registry entry and is never logged. A missing session, a dead socket or a
-//! missing token is a visible delivery error in `diktor live status`; the
-//! journal keeps growing, capture keeps running, and the next batch retries the
-//! same bound session. Delivery never looks the session up again, so it can
-//! never silently retarget another one.
+//! missing token is a visible delivery error in `diktor live status`; delivery
+//! stops for good and the journal keeps growing. Only the owner's
+//! `diktor live retry` makes one more attempt with the same binding: delivery
+//! never looks the session up again and never silently retargets (`T-11`).
 use crate::config::LiveConfig;
 use crate::engine::VoiceRoute;
 use crate::journal::now_ms;
@@ -200,6 +200,9 @@ pub struct Delivery {
     cursor: Cursor,
     gate: BatchGate,
     proactive: ProactiveGate,
+    /// The first send failure stops automatic delivery until a manual retry
+    /// (`diktor live retry`), as the spec requires.
+    halted: bool,
 }
 
 impl Delivery {
@@ -233,6 +236,7 @@ impl Delivery {
                 now,
             ),
             proactive: ProactiveGate::new(config.proactive),
+            halted: false,
         }
     }
 
@@ -245,11 +249,18 @@ impl Delivery {
         speaking: bool,
         force: bool,
     ) -> Option<anyhow::Result<()>> {
+        // A failed batch never retries itself; the journal keeps growing for
+        // `copy` and for the owner's explicit retry.
+        if self.halted {
+            return None;
+        }
         if let Err(error) = self.collect() {
             let reason = format!("{error:#}");
+            self.halted = true;
             self.state.delivery_failed(&reason);
             return Some(Err(error));
         }
+        self.state.delivery_pending(!self.pending.is_empty());
         if self.pending.is_empty() {
             return None;
         }
@@ -262,6 +273,58 @@ impl Delivery {
         if !force && !self.gate.ready(now, chars) {
             return None;
         }
+        match self.attempt(now, speaking) {
+            Ok(chars) => {
+                log::info!(
+                    "Live delivery: {chars} chars to {}",
+                    self.binding.session_id
+                );
+                Some(Ok(()))
+            }
+            Err(error) => {
+                self.halted = true;
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// One attempt at the pending tail, ignoring the cadence; only a success
+    /// moves the cursor and clears the failed state. Backs `diktor live retry`.
+    pub fn retry(&mut self, now: Instant, speaking: bool) -> anyhow::Result<()> {
+        if let Err(error) = self.collect() {
+            let reason = format!("{error:#}");
+            self.halted = true;
+            self.state.delivery_failed(&reason);
+            return Err(error);
+        }
+        self.state.delivery_pending(!self.pending.is_empty());
+        if self.pending.is_empty() {
+            anyhow::bail!("повторять нечего: после курсора нет текста");
+        }
+        match self.attempt(now, speaking) {
+            Ok(chars) => {
+                log::info!(
+                    "Live retry delivered: {chars} chars to {}",
+                    self.binding.session_id
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.halted = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Send the pending tail to the bound session. The caller decides whether
+    /// a batch is due; this is the only place that talks to the socket.
+    fn attempt(&mut self, now: Instant, speaking: bool) -> anyhow::Result<usize> {
+        let chars: usize = self
+            .pending
+            .iter()
+            .filter_map(|record| record.text.as_deref())
+            .map(|text| text.chars().count())
+            .sum();
         let proactive = self.proactive.observe(now, speaking);
         let content = envelope(&self.pending, proactive);
         let result = token_for(&self.sessions_dir, self.binding.pid)
@@ -269,18 +332,14 @@ impl Delivery {
         match result {
             Ok(()) => {
                 self.advance();
+                self.halted = false;
                 self.state.delivery_sent(now_ms());
-                log::info!(
-                    "Live delivery: {} chars to {}",
-                    chars,
-                    self.binding.session_id
-                );
-                Some(Ok(()))
+                Ok(chars)
             }
             Err(error) => {
                 let reason = format!("{error:#}");
                 self.state.delivery_failed(&reason);
-                Some(Err(error))
+                Err(error)
             }
         }
     }
@@ -551,6 +610,14 @@ impl DeliveryHandle {
         }
     }
 
+    /// One manual retry; the batcher thread stops itself only on failure and
+    /// is still alive here, so no restart is needed.
+    pub fn retry(&self) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let speaking = self.route.live_speaking();
+        lock(&self.delivery).retry(now, speaking)
+    }
+
     /// Stop the loop, then attempt one final batch with whatever the workers
     /// finalized on their way out.
     pub fn finish(&mut self) {
@@ -764,9 +831,94 @@ diktor: proactive=invite. Speak only if a question is unanswered, a fact contrad
         let error = status["delivery"]["error"].as_str().unwrap();
         assert!(error.contains("сессия закрыта"), "{error}");
 
-        // Nothing was delivered, so the next batch retries the same text.
+        // No automatic retry: the failed batch stays pending, untouched.
+        assert!(delivery.pump(Instant::now(), false, true).is_none());
+        assert_eq!(state.status_json()["delivery"]["consecutiveFailures"], 1);
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_manual_retry_reaches_a_live_listener_and_clears_the_failure() {
+        let directory = fixture("retry-ok");
+        let sessions = fixture("retry-ok-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal
+            .append_text(LiveChannel::Mic, "повтор сработал")
+            .unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &LiveConfig::default(),
+            Arc::clone(&state),
+            Instant::now(),
+        );
+        // No listener yet: the first attempt fails and stops delivery.
         assert!(delivery.pump(Instant::now(), false, true).unwrap().is_err());
-        assert_eq!(state.status_json()["delivery"]["consecutiveFailures"], 2);
+        assert_eq!(state.status_json()["delivery"]["state"], "failed");
+
+        // The same bound socket is alive now; the owner asks once.
+        let listener = UnixListener::bind(&socket).unwrap();
+        delivery.retry(Instant::now(), false).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).unwrap();
+        assert!(received.contains("[я] повтор сработал"), "{received}");
+
+        let status = state.status_json();
+        assert_eq!(status["delivery"]["state"], "delivered");
+        assert_eq!(status["delivery"]["consecutiveFailures"], 0);
+        assert!(status["delivery"]["error"].is_null());
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 1);
+        // A retry moves nothing else: there is no text left to resend.
+        assert!(delivery.pump(Instant::now(), false, true).is_none());
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_retry_to_a_dead_session_fails_again_and_keeps_the_failure() {
+        let directory = fixture("retry-dead");
+        let sessions = fixture("retry-dead-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal
+            .append_text(LiveChannel::Mic, "никто не ждёт")
+            .unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&directory.join("dead.sock"), pid);
+        let state = state_for(&run_dir, &target);
+        let mut delivery = Delivery::new(
+            run_dir,
+            &target,
+            sessions.clone(),
+            &LiveConfig::default(),
+            Arc::clone(&state),
+            Instant::now(),
+        );
+        assert!(delivery.pump(Instant::now(), false, true).unwrap().is_err());
+        let error = delivery.retry(Instant::now(), false).unwrap_err();
+        assert!(format!("{error:#}").contains("сессия закрыта"), "{error:#}");
+
+        let status = state.status_json();
+        assert_eq!(status["delivery"]["state"], "failed");
+        assert_eq!(status["delivery"]["consecutiveFailures"], 2);
+        assert!(status["delivery"]["error"].is_string());
         fs::remove_dir_all(directory).unwrap();
         fs::remove_dir_all(sessions).unwrap();
     }

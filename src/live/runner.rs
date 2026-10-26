@@ -21,12 +21,13 @@ use crate::live::journal::{LiveChannel, LiveJournal, LiveJournalRecord};
 use crate::live::mode::{Mode, ModeGuard};
 use crate::live::registry;
 use crate::live::target::LiveTarget;
+use crate::voice_session::bar_state::{BarState, BarTarget, LiveBar, LiveTrack};
 use crate::voice_session::state::lock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, StreamOptions, Task};
@@ -176,7 +177,12 @@ pub enum TrackHealth {
 struct TrackState {
     health: TrackHealth,
     reason: Option<String>,
+    /// The changing partial text, as the panel shows it.
     last: String,
+    /// The last finalized segment text, as the bar file shows it.
+    final_text: String,
+    /// A segment is in flight (`speaking` in the bar file).
+    speaking: bool,
     last_segment_ts: Option<i64>,
     dropped: u64,
 }
@@ -187,6 +193,8 @@ impl Default for TrackState {
             health: TrackHealth::Starting,
             reason: None,
             last: String::new(),
+            final_text: String::new(),
+            speaking: false,
             last_segment_ts: None,
             dropped: 0,
         }
@@ -203,6 +211,8 @@ struct DeliveryStatus {
     /// Failures since the last success, in a row.
     failures: u64,
     error: Option<String>,
+    /// Finalized text sits in the delivery buffer, unsent.
+    pending: bool,
 }
 
 impl DeliveryStatus {
@@ -211,6 +221,17 @@ impl DeliveryStatus {
             "failed"
         } else if self.sent > 0 {
             "delivered"
+        } else {
+            "idle"
+        }
+    }
+
+    /// The bar file's `delivery`, which has no "delivered" value.
+    fn bar_state(&self) -> &'static str {
+        if self.error.is_some() {
+            "failed"
+        } else if self.pending {
+            "pending"
         } else {
             "idle"
         }
@@ -228,9 +249,13 @@ struct Inner {
     delivery: DeliveryStatus,
 }
 
-/// The run's current state, read by `diktor live status` and by the start wait.
+/// The run's current state, read by `diktor live status`, by the start wait
+/// and by the bar file.
 pub struct LiveState {
     inner: Mutex<Inner>,
+    /// Set only on Hyprland: every visible change is mirrored into
+    /// `voice-state.json` (`bar_state::BarState`).
+    bar: Mutex<Option<Arc<BarState>>>,
 }
 
 impl LiveState {
@@ -251,24 +276,100 @@ impl LiveState {
                 tracks: [TrackState::default(), TrackState::default()],
                 delivery: DeliveryStatus::default(),
             }),
+            bar: Mutex::new(None),
         }
+    }
+
+    /// Start mirroring into the bar file; `None` keeps this run silent.
+    pub(crate) fn attach_bar(self: &Arc<Self>, bar: Option<Arc<BarState>>) {
+        *lock(&self.bar) = bar;
+        self.publish_live();
+    }
+
+    /// Live stopped: the bar file's `live` section becomes null.
+    pub(crate) fn clear_live(&self) {
+        let bar = lock(&self.bar).clone();
+        if let Some(bar) = bar {
+            bar.set_live(None);
+        }
+    }
+
+    /// Copy the visible run state into the bar file. A level-only change
+    /// renders the same `LiveBar` and `BarState` does not rewrite the file.
+    fn publish_live(&self) {
+        let bar = lock(&self.bar).clone();
+        let Some(bar) = bar else {
+            return;
+        };
+        let live = {
+            let inner = lock(&self.inner);
+            LiveBar {
+                active: true,
+                target: Some(BarTarget {
+                    session_id: inner.target.session_id.clone(),
+                    name: inner.target.name.clone(),
+                }),
+                tracks: LiveChannel::ALL
+                    .iter()
+                    .map(|channel| {
+                        let track = &inner.tracks[channel.index()];
+                        LiveTrack {
+                            channel: match channel {
+                                LiveChannel::Mic => "mic",
+                                LiveChannel::System => "system",
+                            },
+                            speaking: track.speaking,
+                            last: track.final_text.clone(),
+                        }
+                    })
+                    .collect(),
+                delivery: inner.delivery.bar_state(),
+                error: inner
+                    .delivery
+                    .error
+                    .clone()
+                    .or_else(|| Self::error_of(&inner)),
+            }
+        };
+        bar.set_live(Some(live));
     }
 
     /// One batch reached the bound session: clear the failure state.
     pub(crate) fn delivery_sent(&self, ts: i64) {
-        let mut inner = lock(&self.inner);
-        inner.delivery.last_ts = Some(ts);
-        inner.delivery.sent += 1;
-        inner.delivery.failures = 0;
-        inner.delivery.error = None;
+        {
+            let mut inner = lock(&self.inner);
+            inner.delivery.last_ts = Some(ts);
+            inner.delivery.sent += 1;
+            inner.delivery.failures = 0;
+            inner.delivery.error = None;
+            inner.delivery.pending = false;
+        }
+        self.publish_live();
     }
 
     /// A batch did not reach the bound session. The visible error stays until
-    /// the next success; the journal keeps growing.
+    /// a manual retry succeeds; the journal keeps growing.
     pub(crate) fn delivery_failed(&self, reason: &str) {
-        let mut inner = lock(&self.inner);
-        inner.delivery.failures += 1;
-        inner.delivery.error = Some(reason.to_string());
+        {
+            let mut inner = lock(&self.inner);
+            inner.delivery.failures += 1;
+            inner.delivery.error = Some(reason.to_string());
+        }
+        self.publish_live();
+    }
+
+    /// Finalized text entered or left the delivery buffer.
+    pub(crate) fn delivery_pending(&self, pending: bool) {
+        {
+            let mut inner = lock(&self.inner);
+            inner.delivery.pending = pending;
+        }
+        self.publish_live();
+    }
+
+    /// A retry is offered only after a failure stopped automatic delivery.
+    fn delivery_can_retry(&self) -> bool {
+        lock(&self.inner).delivery.state() == "failed"
     }
 
     fn refresh(inner: &mut Inner) {
@@ -295,33 +396,53 @@ impl LiveState {
     }
 
     pub fn track_ready(&self, channel: LiveChannel) {
-        let mut inner = lock(&self.inner);
-        inner.tracks[channel.index()].health = TrackHealth::Listening;
-        Self::refresh(&mut inner);
+        {
+            let mut inner = lock(&self.inner);
+            inner.tracks[channel.index()].health = TrackHealth::Listening;
+            Self::refresh(&mut inner);
+        }
+        self.publish_live();
     }
 
     pub fn track_failed(&self, channel: LiveChannel, reason: &str) {
-        let mut inner = lock(&self.inner);
-        let track = &mut inner.tracks[channel.index()];
-        if track.health == TrackHealth::Failed {
-            return;
+        {
+            let mut inner = lock(&self.inner);
+            let track = &mut inner.tracks[channel.index()];
+            if track.health == TrackHealth::Failed {
+                return;
+            }
+            track.health = TrackHealth::Failed;
+            track.reason = Some(reason.to_string());
+            Self::refresh(&mut inner);
         }
-        track.health = TrackHealth::Failed;
-        track.reason = Some(reason.to_string());
-        Self::refresh(&mut inner);
         log::warn!("Live {channel:?} track failed: {reason}");
+        self.publish_live();
     }
 
     fn note_text(&self, channel: LiveChannel, text: &str) {
-        let mut inner = lock(&self.inner);
-        let track = &mut inner.tracks[channel.index()];
-        if track.last != text {
+        let changed = {
+            let mut inner = lock(&self.inner);
+            let track = &mut inner.tracks[channel.index()];
+            let speaking = !text.trim().is_empty();
+            let changed = track.last != text || track.speaking != speaking;
             text.clone_into(&mut track.last);
+            track.speaking = speaking;
+            changed
+        };
+        if changed {
+            self.publish_live();
         }
     }
 
-    fn note_segment(&self, channel: LiveChannel, ts: i64) {
-        lock(&self.inner).tracks[channel.index()].last_segment_ts = Some(ts);
+    fn note_segment(&self, channel: LiveChannel, ts: i64, text: &str) {
+        {
+            let mut inner = lock(&self.inner);
+            let track = &mut inner.tracks[channel.index()];
+            track.last_segment_ts = Some(ts);
+            text.clone_into(&mut track.final_text);
+            track.speaking = false;
+        }
+        self.publish_live();
     }
 
     fn note_dropped(&self, channel: LiveChannel, dropped: u64) {
@@ -434,7 +555,7 @@ pub fn append_segment(
         return Ok(None);
     }
     let record = lock(journal).append_text(channel, text)?;
-    state.note_segment(channel, record.ts);
+    state.note_segment(channel, record.ts, text);
     log::info!(
         "Live {channel:?} segment {}: {} chars",
         record.seq,
@@ -765,8 +886,18 @@ impl LiveRun {
         if let Some(mut delivery) = self.delivery.take() {
             delivery.finish();
         }
+        // The bar icon stops showing live; dictation fields stay untouched.
+        self.state.clear_live();
         self.guard.release(Mode::Live);
         log::info!("Live run stopped");
+    }
+
+    /// One attempt at the pending tail, to the binding fixed at start.
+    fn retry_delivery(&self) -> anyhow::Result<()> {
+        let Some(delivery) = self.delivery.as_ref() else {
+            anyhow::bail!("live уже остановлен");
+        };
+        delivery.retry()
     }
 }
 
@@ -786,6 +917,9 @@ pub struct LiveManager {
     /// models while the daemon is still loading that one: three concurrent
     /// Vulkan model loads kill the process (`vkCreateFence: Invalid device`).
     dictation_model: Arc<crate::engine::Transcriber>,
+    /// The Hyprland bar file, shared with the dictation manager; empty on
+    /// other desktops.
+    bar: Arc<OnceLock<Arc<BarState>>>,
     /// Serializes start so two calls cannot open two runs.
     starting: Mutex<()>,
     run: Mutex<Option<LiveRun>>,
@@ -798,6 +932,7 @@ impl LiveManager {
         guard: Arc<ModeGuard>,
         wav: Option<WavInput>,
         dictation_model: Arc<crate::engine::Transcriber>,
+        bar: Arc<OnceLock<Arc<BarState>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -805,6 +940,7 @@ impl LiveManager {
             guard,
             wav,
             dictation_model,
+            bar,
             starting: Mutex::new(()),
             run: Mutex::new(None),
         })
@@ -884,6 +1020,21 @@ impl LiveManager {
             Some(run) => run.state.status_json(),
             None => json!({ "state": "off", "tracks": [] }),
         }
+    }
+
+    /// One manual retry of the batch that failed, to the same bound session.
+    /// Refused when live is not running or delivery never failed; the cursor
+    /// is never moved by anything but a successful send (`T-11`).
+    pub fn retry(&self) -> Result<Value, String> {
+        let run = lock(&self.run);
+        let Some(run) = run.as_ref() else {
+            return Err("live не идёт — повторять нечего".into());
+        };
+        if !run.state.delivery_can_retry() {
+            return Err("доставка не падала — повторять нечего".into());
+        }
+        run.retry_delivery().map_err(|error| format!("{error:#}"))?;
+        Ok(run.state.status_json())
     }
 
     fn spawn_run(&self, target: LiveTarget, request: &LiveStartRequest) -> anyhow::Result<LiveRun> {
@@ -999,6 +1150,9 @@ impl LiveManager {
             state.session_id(),
             system_target.node
         );
+        // Hyprland only, and after every fallible step: a failed start never
+        // leaves the bar showing a run that does not exist.
+        state.attach_bar(self.bar.get().cloned());
         Ok(LiveRun {
             state,
             stop,
@@ -1224,6 +1378,7 @@ mod tests {
             Arc::clone(&guard),
             None,
             transcriber,
+            Arc::new(OnceLock::new()),
         );
         let error = manager
             .start(&LiveStartRequest {
@@ -1234,8 +1389,42 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("идёт диктовка"), "{error}");
         assert_eq!(guard.owner(), Some(Mode::Dictation));
-        // Nothing was spawned: the run slot is still empty.
+        // Nothing was spawned: the run slot is still empty, so no retry.
         assert_eq!(manager.status()["state"], "off");
+        assert!(manager.retry().is_err());
+    }
+
+    #[test]
+    fn a_retry_is_only_offered_after_a_delivery_failure() {
+        let root = std::env::temp_dir().join(format!("diktor-live-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let journal = Mutex::new(LiveJournal::open(&root, "1-2").unwrap());
+        let directory = lock(&journal).directory().to_path_buf();
+        let sink = SystemTarget {
+            target: "sink".into(),
+            serial: None,
+            node: "sink".into(),
+        };
+        let target = LiveTarget {
+            session_id: "s".into(),
+            name: "n".into(),
+            name_source: crate::live::target::NameSource::User,
+            cwd: "/".into(),
+            status: "idle".into(),
+            pid: 1,
+            updated_at: 0,
+            socket: "/run/x.sock".into(),
+            user_named: true,
+        };
+        let state = LiveState::new(target, sink, directory, "1-2".into());
+        assert!(!state.delivery_can_retry(), "nothing has failed yet");
+        state.delivery_sent(1);
+        assert!(!state.delivery_can_retry(), "a success is not a failure");
+        state.delivery_failed("сессия закрыта");
+        assert!(state.delivery_can_retry());
+        state.delivery_sent(2);
+        assert!(!state.delivery_can_retry(), "a retry success clears it");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

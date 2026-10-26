@@ -2,11 +2,14 @@
 //! widget watches one small JSON file, replaced atomically and only when what
 //! the bar shows changes:
 //!
-//! `{state, tooltip, language, rescue: null | {id, count, title, reason, text, copy, close}}`
+//! `{state, tooltip, language, rescue, icon, live, dictation}`
 //!
 //! `state` is only the live voice state (off / listening / speech / sending /
-//! error). `rescue` is text no window received: the widget shows it in a
-//! popup with Copy (`diktor copy`) and Close (`diktor dismiss`).
+//! error). `rescue` is text no window received: the widget shows it in a popup
+//! with Copy (`diktor copy`) and Close (`diktor dismiss`). `icon` applies the
+//! bar icon precedence: error, then live, then speech, then listening, then
+//! off. `live` and `dictation` carry the live run and the dictation delivery
+//! choice for the bar (`../specs/live-mode.md`, use case 6).
 use super::state::{lock, Snapshot, Status};
 use crate::journal::{joined, Phrase};
 use serde::Serialize;
@@ -53,16 +56,113 @@ pub fn reason_text(code: &str) -> &'static str {
     }
 }
 
-/// What the bar shows. Comparing this, not the snapshot, skips countdown ticks.
+/// A bound Claude session as the bar shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BarTarget {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub name: String,
+}
+
+/// One live track. `speaking` follows the track's in-flight segment; `last` is
+/// the last finalized segment text, never the changing partial.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LiveTrack {
+    pub channel: &'static str,
+    pub speaking: bool,
+    pub last: String,
+}
+
+/// The live section; `None` in the file whenever live is off.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LiveBar {
+    pub active: bool,
+    pub target: Option<BarTarget>,
+    /// At most one entry per channel.
+    pub tracks: Vec<LiveTrack>,
+    /// "idle" | "pending" | "failed".
+    pub delivery: &'static str,
+    pub error: Option<String>,
+}
+
+/// Where dictation delivers: the focused window (default) or one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DictationBar {
+    /// "window" | "session".
+    pub delivery: &'static str,
+    pub target: Option<BarTarget>,
+}
+
+impl Default for DictationBar {
+    fn default() -> Self {
+        Self {
+            delivery: "window",
+            target: None,
+        }
+    }
+}
+
+impl DictationBar {
+    pub fn window() -> Self {
+        Self::default()
+    }
+
+    pub fn session(session_id: &str, name: &str) -> Self {
+        Self {
+            delivery: "session",
+            target: Some(BarTarget {
+                session_id: session_id.to_string(),
+                name: name.to_string(),
+            }),
+        }
+    }
+}
+
+/// What the bar icon shows. The precedence is the spec's: error, then live,
+/// then speech, then listening, then off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconMode {
+    Error,
+    Live,
+    Speech,
+    Listening,
+    Off,
+}
+
+pub fn icon_mode(state: &str, live: Option<&LiveBar>) -> IconMode {
+    if state == "error" || live.is_some_and(|live| live.error.is_some()) {
+        IconMode::Error
+    } else if live.is_some_and(|live| live.active) {
+        IconMode::Live
+    } else if state == "speech" {
+        IconMode::Speech
+    } else if state == "listening" || state == "sending" {
+        IconMode::Listening
+    } else {
+        IconMode::Off
+    }
+}
+
+/// What the bar shows. Comparing this, not the snapshot, skips countdown and
+/// level-only ticks and keeps the file untouched when nothing visible moved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Shown {
     state: &'static str,
     tooltip: &'static str,
     language: String,
     rescue: Vec<Phrase>,
+    live: Option<LiveBar>,
+    dictation: DictationBar,
 }
 
-fn shown(snapshot: Option<&Snapshot>, rescue: &[Phrase], language: &str) -> Shown {
+fn shown(
+    snapshot: Option<&Snapshot>,
+    rescue: &[Phrase],
+    language: &str,
+    live: Option<LiveBar>,
+    dictation: DictationBar,
+) -> Shown {
     let (state, tooltip) = match snapshot.map(|s| (s.status, s.speech_active, s.error.as_deref())) {
         None | Some((Status::Off, ..)) => ("off", ""),
         Some((Status::Stopping, ..)) => ("off", status_text("stopping")),
@@ -79,6 +179,8 @@ fn shown(snapshot: Option<&Snapshot>, rescue: &[Phrase], language: &str) -> Show
         tooltip,
         language: language.to_string(),
         rescue: rescue.to_vec(),
+        live,
+        dictation,
     }
 }
 
@@ -102,6 +204,9 @@ struct BarFile<'a> {
     /// Recognition language: "auto", "ru", "en", ...
     language: &'a str,
     rescue: Option<RescueFile>,
+    icon: IconMode,
+    live: Option<&'a LiveBar>,
+    dictation: &'a DictationBar,
 }
 
 fn render(shown: &Shown) -> BarFile<'_> {
@@ -119,11 +224,15 @@ fn render(shown: &Shown) -> BarFile<'_> {
         tooltip: shown.tooltip,
         language: &shown.language,
         rescue,
+        icon: icon_mode(shown.state, shown.live.as_ref()),
+        live: shown.live.as_ref(),
+        dictation: &shown.dictation,
     }
 }
 
 pub struct BarState {
     path: PathBuf,
+    live: Mutex<Option<LiveBar>>,
     last: Mutex<Option<Shown>>,
 }
 
@@ -132,14 +241,42 @@ impl BarState {
     pub fn new(runtime: PathBuf) -> Self {
         Self {
             path: runtime.join("voice-state.json"),
+            live: Mutex::new(None),
             last: Mutex::new(None),
         }
     }
 
     /// `snapshot` None is "voice mode off"; written at startup so a crash
     /// cannot leave a stale "listening" behind.
-    pub fn show(&self, snapshot: Option<&Snapshot>, rescue: &[Phrase], language: &str) {
-        let shown = shown(snapshot, rescue, language);
+    pub fn show(
+        &self,
+        snapshot: Option<&Snapshot>,
+        rescue: &[Phrase],
+        language: &str,
+        dictation: DictationBar,
+    ) {
+        let live = lock(&self.live).clone();
+        self.commit(shown(snapshot, rescue, language, live, dictation));
+    }
+
+    /// The live section changed. A different `speaking` or `last` rewrites the
+    /// file; the same one (a level-only tick) does not.
+    pub fn set_live(&self, live: Option<LiveBar>) {
+        {
+            let mut held = lock(&self.live);
+            if *held == live {
+                return;
+            }
+            *held = live;
+        }
+        let Some(mut last) = lock(&self.last).clone() else {
+            return;
+        };
+        last.live = lock(&self.live).clone();
+        self.commit(last);
+    }
+
+    fn commit(&self, shown: Shown) {
         let mut last = lock(&self.last);
         if last.as_ref() == Some(&shown) {
             return;
@@ -193,12 +330,47 @@ mod tests {
         }
     }
 
+    fn live() -> LiveBar {
+        LiveBar {
+            active: true,
+            target: Some(BarTarget {
+                session_id: "session-1".into(),
+                name: "diktor-live".into(),
+            }),
+            tracks: vec![
+                LiveTrack {
+                    channel: "mic",
+                    speaking: true,
+                    last: "привет".into(),
+                },
+                LiveTrack {
+                    channel: "system",
+                    speaking: false,
+                    last: "как дела".into(),
+                },
+            ],
+            delivery: "pending",
+            error: None,
+        }
+    }
+
     #[test]
     fn icon_is_only_the_live_state_even_with_text_to_rescue() {
         let rescue = [phrase(1, "текст", "target_changed")];
-        let state =
-            |status, speech| shown(Some(&snapshot(status, speech, None)), &rescue, "auto").state;
-        assert_eq!(shown(None, &rescue, "auto").state, "off");
+        let state = |status, speech| {
+            shown(
+                Some(&snapshot(status, speech, None)),
+                &rescue,
+                "auto",
+                None,
+                DictationBar::default(),
+            )
+            .state
+        };
+        assert_eq!(
+            shown(None, &rescue, "auto", None, DictationBar::default()).state,
+            "off"
+        );
         assert_eq!(state(Status::Off, false), "off");
         assert_eq!(state(Status::Stopping, false), "off");
         assert_eq!(state(Status::Loading, false), "listening");
@@ -218,6 +390,8 @@ mod tests {
                 phrase(5, "вторая", "interrupted"),
             ],
             "en",
+            None,
+            DictationBar::default(),
         );
         let json: Value = serde_json::to_value(render(&shown)).unwrap();
         assert_eq!(json["state"], "off");
@@ -229,14 +403,75 @@ mod tests {
         assert_eq!(json["rescue"]["reason"], reason_text("interrupted"));
         assert_eq!(json["rescue"]["copy"], "Скопировать");
         assert_eq!(json["rescue"]["close"], "Закрыть");
-        let none: Value = serde_json::to_value(render(&super::shown(None, &[], "auto"))).unwrap();
+        let none: Value = serde_json::to_value(render(&super::shown(
+            None,
+            &[],
+            "auto",
+            None,
+            DictationBar::default(),
+        )))
+        .unwrap();
         assert!(none["rescue"].is_null());
         let error = super::shown(
             Some(&snapshot(Status::Error, false, Some("weird"))),
             &[],
             "auto",
+            None,
+            DictationBar::default(),
         );
         assert_eq!(error.tooltip, reason_text("model"));
+    }
+
+    #[test]
+    fn live_fields_serialize_without_disturbing_the_dictation_state() {
+        let rescue = [phrase(1, "текст", "target_changed")];
+        let shown = shown(
+            Some(&snapshot(Status::Listening, false, None)),
+            &rescue,
+            "ru",
+            Some(live()),
+            DictationBar::default(),
+        );
+        let json: Value = serde_json::to_value(render(&shown)).unwrap();
+        // The dictation state and its rescue are exactly as before.
+        assert_eq!(json["state"], "listening");
+        assert_eq!(json["rescue"]["text"], "текст");
+        assert_eq!(json["live"]["active"], true);
+        assert_eq!(json["live"]["target"]["sessionId"], "session-1");
+        assert_eq!(json["live"]["target"]["name"], "diktor-live");
+        assert_eq!(json["live"]["delivery"], "pending");
+        assert!(json["live"]["error"].is_null());
+        let tracks = json["live"]["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2, "at most one entry per channel");
+        assert_eq!(tracks[0]["channel"], "mic");
+        assert_eq!(tracks[0]["speaking"], true);
+        assert_eq!(tracks[0]["last"], "привет");
+        assert_eq!(tracks[1]["channel"], "system");
+        assert_eq!(json["dictation"]["delivery"], "window");
+        assert!(json["dictation"]["target"].is_null());
+    }
+
+    #[test]
+    fn the_icon_follows_the_mode_precedence() {
+        let active = |error: Option<&str>| LiveBar {
+            error: error.map(str::to_owned),
+            ..live()
+        };
+        assert_eq!(
+            icon_mode("error", Some(&active(None))),
+            IconMode::Error,
+            "dictation error wins over live"
+        );
+        assert_eq!(
+            icon_mode("off", Some(&active(Some("сессия закрыта")))),
+            IconMode::Error,
+            "a live error wins over live"
+        );
+        assert_eq!(icon_mode("speech", Some(&active(None))), IconMode::Live);
+        assert_eq!(icon_mode("speech", None), IconMode::Speech);
+        assert_eq!(icon_mode("listening", None), IconMode::Listening);
+        assert_eq!(icon_mode("sending", None), IconMode::Listening);
+        assert_eq!(icon_mode("off", None), IconMode::Off);
     }
 
     #[test]
@@ -244,21 +479,39 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("diktor-bar-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let bar = BarState::new(directory.clone());
+        bar.set_live(Some(live()));
         let mut listening = snapshot(Status::Listening, false, None);
-        bar.show(Some(&listening), &[], "ru");
+        bar.show(Some(&listening), &[], "ru", DictationBar::default());
         let first = std::fs::metadata(&bar.path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
+        // A level-only tick (revision and countdown) renders the same file.
         listening.revision += 1;
         listening.silence_remaining_ms = Some(500);
-        bar.show(Some(&listening), &[], "ru");
+        bar.show(Some(&listening), &[], "ru", DictationBar::default());
+        bar.set_live(Some(live()));
         assert_eq!(
             std::fs::metadata(&bar.path).unwrap().modified().unwrap(),
             first
         );
-        bar.show(None, &[phrase(1, "текст", "cancelled")], "ru");
+        // A `speaking` change counts and is written.
+        let mut speaking = live();
+        speaking.tracks[0].speaking = false;
+        bar.set_live(Some(speaking));
+        assert_ne!(
+            std::fs::metadata(&bar.path).unwrap().modified().unwrap(),
+            first
+        );
+        bar.show(
+            None,
+            &[phrase(1, "текст", "cancelled")],
+            "ru",
+            DictationBar::window(),
+        );
         let written: Value = serde_json::from_slice(&std::fs::read(&bar.path).unwrap()).unwrap();
         assert_eq!(written["state"], "off");
         assert_eq!(written["rescue"]["text"], "текст");
+        assert_eq!(written["live"]["active"], true);
+        assert_eq!(written["icon"], "live");
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&bar.path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);

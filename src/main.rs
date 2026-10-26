@@ -193,6 +193,11 @@ enum LiveAction {
     /// Copy the transcript tail no session received to the clipboard; works
     /// while the daemon is dead and does not move the delivery cursor.
     Copy,
+    /// Retry the failed batch once, to the same bound session.
+    Retry {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -416,6 +421,7 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
         Arc::clone(&mode),
         wav,
         Arc::clone(&transcriber),
+        manager.bar_handle(),
     );
 
     let server_manager = Arc::clone(&manager);
@@ -512,6 +518,10 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
                         Err(error) => json!({ "ok": false, "error": error }),
                     }
                 }
+                "live retry" => match server_live.retry() {
+                    Ok(state) => json!({ "ok": true, "live": state }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                },
                 "live stop" => json!({ "ok": true, "live": server_live.stop() }),
                 "live status" => json!({ "ok": true, "live": server_live.status() }),
                 other => json!({ "ok": false, "error": format!("unknown request {other:?}") }),
@@ -897,7 +907,7 @@ fn devices() -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `diktor live targets|sinks|start|stop|status`.
+/// `diktor live targets|sinks|start|stop|status|retry|copy`.
 fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
     match action {
         LiveAction::Targets { json: _ } => {
@@ -948,6 +958,19 @@ fn live_command(action: LiveAction) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::FAILURE);
                 }
             };
+            print_live(&reply["live"], json);
+        }
+        LiveAction::Retry { json } => {
+            let reply = ipc::request(&socket()?, "live retry").map_err(not_running)?;
+            if reply["ok"].as_bool() != Some(true) {
+                eprintln!(
+                    "diktor: {}",
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or("повторить доставку не удалось")
+                );
+                return Ok(ExitCode::FAILURE);
+            }
             print_live(&reply["live"], json);
         }
         LiveAction::Copy => {

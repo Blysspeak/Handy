@@ -4,9 +4,11 @@
 //
 // State comes from $XDG_RUNTIME_DIR/diktor/voice-state.json, which the diktor
 // daemon replaces atomically (src/voice_session/bar_state.rs):
-//   {state, tooltip, language, rescue: null | {id, count, title, reason, text, copy, close}}
-// The icon is only the mode state: off, dictation (breathing) or live (two
-// dots). Left click opens the Diktor panel
+//   {state, tooltip, language, icon, rescue, live, dictation}
+// `icon` already applies the mode precedence (error, live, speech, listening,
+// off), so the bar knows live is running even when it was started outside the
+// panel. The icon is only the mode state: off, dictation (breathing) or live
+// (two dots). Left click opens the Diktor panel
 // (`diktor panel`, which flips $XDG_RUNTIME_DIR/diktor/panel), right click
 // copies text that was never inserted (`diktor copy`); middle click is unused.
 // While `rescue` is set, a popup shows that text with Copy / Close on the
@@ -76,6 +78,10 @@ Item {
   property var liveSinks: []
   property var liveDevices: []
   property string liveState: "off"
+  // The file's live section: the icon follows it even when the panel is
+  // closed, so live started from the CLI still shows.
+  property var stateLive: null
+  property string iconMode: "off"
   property var liveTracks: []
   property var liveDelivery: null
   property var liveTarget: null
@@ -99,7 +105,7 @@ Item {
   // The file `hotkeys --json` checked (or would check when nothing was found).
   property string hotkeyFile: ""
   property bool rescueCopied: false
-  readonly property bool liveActive: liveState !== "off"
+  readonly property bool liveActive: liveState !== "off" || (stateLive !== null && stateLive.active === true)
   readonly property bool dictationRunning: ["listening", "speech", "sending"].indexOf(voiceState) >= 0
 
   implicitWidth: button.implicitWidth + (root.liveActive ? Style.space(10) : 0)
@@ -109,6 +115,8 @@ Item {
     var data = {}
     try { data = JSON.parse(raw) } catch (e) {}
     voiceState = String(data.state || "off")
+    iconMode = String(data.icon || data.state || "off")
+    stateLive = data.live && typeof data.live === "object" ? data.live : null
     tooltip = String(data.tooltip || "")
     language = String(data.language || "")
     var next = data.rescue && data.rescue.text ? data.rescue : null
@@ -227,6 +235,14 @@ Item {
   function copyLive() {
     if (liveCopyProc.running) return
     liveCopyProc.running = true
+  }
+
+  // One manual retry of the batch that failed, to the same bound session.
+  // The daemon refuses when live is off or delivery never failed.
+  function retryLive() {
+    if (liveBusy) return
+    liveBusy = true
+    liveCall(["live", "retry", "--json"])
   }
 
   function openJournal() {
@@ -723,9 +739,9 @@ Item {
     anchors.fill: parent
     bar: root.bar
     text: "󰍬"
-    dimmed: root.voiceState === "off" && !root.liveActive
-    active: root.liveActive || ["speech", "sending", "error"].indexOf(root.voiceState) >= 0
-    activeColor: root.voiceState === "error" ? Color.urgent : Color.accent
+    dimmed: root.iconMode === "off"
+    active: root.iconMode !== "off"
+    activeColor: root.iconMode === "error" ? Color.urgent : Color.accent
     tooltipText: (root.language ? "Diktor · " + root.language.toUpperCase() : "Diktor")
       + (root.liveActive ? "\nLive: " + root.liveSub() : "")
       + (root.tooltip ? "\n" + root.tooltip : "")
@@ -761,7 +777,7 @@ Item {
 
   // The only animation: a subtle breath while speech is heard.
   SequentialAnimation on opacity {
-    running: root.voiceState === "speech"
+    running: root.iconMode === "speech"
     loops: Animation.Infinite
     alwaysRunToEnd: true
     NumberAnimation { to: 0.6; duration: 650; easing.type: Easing.InOutSine }
@@ -1334,6 +1350,14 @@ Item {
               // The live tail, not the dictation journal: this row reports a
               // live delivery failure.
               onClicked: root.copyLive()
+            }
+            // The mock's ghost button: bordered, muted, its own width.
+            Button {
+              text: "Повторить"
+              bordered: true
+              foreground: Color.muted
+              enabled: !root.liveBusy
+              onClicked: root.retryLive()
             }
           }
           Text {

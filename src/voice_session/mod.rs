@@ -1,4 +1,4 @@
-mod bar_state;
+pub(crate) mod bar_state;
 mod desktop;
 pub mod state;
 
@@ -9,7 +9,7 @@ use crate::live::delivery;
 use crate::live::mode::{Mode, ModeGuard};
 use crate::live::registry;
 use crate::live::target::LiveTarget;
-use bar_state::BarState;
+use bar_state::{BarState, DictationBar};
 use desktop::DesktopBridge;
 use serde::Deserialize;
 use state::{
@@ -154,8 +154,9 @@ pub struct VoiceSessionManager {
     journal: Arc<Journal>,
     /// The popup's phrases, reloaded whenever the journal changes them.
     rescue: Mutex<Vec<Phrase>>,
-    /// Hyprland only: state goes to the Omarchy bar widget.
-    bar: OnceLock<BarState>,
+    /// Hyprland only: state goes to the Omarchy bar widget. The live manager
+    /// holds the same lock, so both modes write one file.
+    bar: Arc<OnceLock<Arc<BarState>>>,
     runtime: PathBuf,
     /// The glossary, applied to every final phrase.
     rewrite: Option<Rewrite>,
@@ -163,6 +164,8 @@ pub struct VoiceSessionManager {
     mode: Arc<ModeGuard>,
     /// The panel's choice for the next dictation run, not yet consumed.
     dictation: Mutex<Option<DictationChoice>>,
+    /// What the bar file reports: the current or next run's delivery.
+    dictation_bar: Mutex<DictationBar>,
 }
 
 impl VoiceSessionManager {
@@ -183,14 +186,20 @@ impl VoiceSessionManager {
             busy: AtomicBool::new(false),
             journal,
             rescue: Mutex::new(Vec::new()),
-            bar: OnceLock::new(),
+            bar: Arc::new(OnceLock::new()),
             runtime,
             rewrite,
             mode,
             dictation: Mutex::new(None),
+            dictation_bar: Mutex::new(DictationBar::default()),
         });
         manager.reload_rescue();
         manager
+    }
+
+    /// The bar file lock, shared with the live manager.
+    pub(crate) fn bar_handle(&self) -> Arc<OnceLock<Arc<BarState>>> {
+        Arc::clone(&self.bar)
     }
 
     /// Starts the desktop helper (Hyprland or KDE, from XDG_CURRENT_DESKTOP).
@@ -221,7 +230,9 @@ impl VoiceSessionManager {
                         "KDE"
                     };
                     if bridge.bar_indicator() {
-                        let _ = manager.bar.set(BarState::new(manager.runtime.clone()));
+                        let _ = manager
+                            .bar
+                            .set(Arc::new(BarState::new(manager.runtime.clone())));
                         // Also shows text an earlier run could not insert.
                         manager.refresh_bar(None);
                     }
@@ -250,7 +261,19 @@ impl VoiceSessionManager {
         {
             return Err("выберите сессию: без неё диктовка в сессию не стартует".into());
         }
+        let dictation = match choice.mode {
+            DictationMode::Window => DictationBar::window(),
+            DictationMode::Session => {
+                let id = choice.target.as_deref().unwrap_or_default().trim();
+                let name = registry::resolve_in(&registry::sessions_dir(), id)
+                    .map(|target| target.name)
+                    .unwrap_or_else(|_| id.to_string());
+                DictationBar::session(id, &name)
+            }
+        };
+        *lock(&self.dictation_bar) = dictation;
         *lock(&self.dictation) = Some(choice);
+        self.refresh_bar(self.snapshot().as_ref());
         Ok(())
     }
 
@@ -286,6 +309,13 @@ impl VoiceSessionManager {
                 self.mode.release(Mode::Dictation);
                 log::warn!("Voice toggle refused: {reason}");
                 return Err(reason);
+            }
+        };
+        // The bar file reports the delivery this run actually uses.
+        *lock(&self.dictation_bar) = match &delivery {
+            RunDelivery::Window => DictationBar::window(),
+            RunDelivery::Session { target, .. } => {
+                DictationBar::session(&target.session_id, &target.name)
             }
         };
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -513,6 +543,8 @@ impl VoiceSessionManager {
             std::thread::sleep(Duration::from_millis(30));
         }
         queue.stopped();
+        // The choice is per run: after it ends the bar reports the default.
+        *lock(&self.dictation_bar) = DictationBar::window();
         self.publish(&queue);
         self.busy.store(false, Ordering::Release);
         // The microphone is free again only after the lease is actually gone.
@@ -622,6 +654,7 @@ impl VoiceSessionManager {
                 snapshot,
                 &lock(&self.rescue),
                 &self.transcription.language(),
+                lock(&self.dictation_bar).clone(),
             );
         }
     }
