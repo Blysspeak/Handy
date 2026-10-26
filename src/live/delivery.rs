@@ -13,10 +13,11 @@
 //!
 //! The `peerToken` lives in the `<pid>.<hash>.key` file beside the session's
 //! registry entry and is never logged. A missing session, a dead socket or a
-//! missing token is a visible delivery error in `diktor live status`; delivery
-//! stops for good and the journal keeps growing. Only the owner's
-//! `diktor live retry` makes one more attempt with the same binding: delivery
-//! never looks the session up again and never silently retargets (`T-11`).
+//! missing token is a visible delivery error in `diktor live status`;
+//! automatic delivery stops and the journal keeps growing. Two things attempt
+//! once more with the same binding: the owner's `diktor live retry` and the
+//! stop's one final batch. Delivery never looks the session up again and
+//! never silently retargets (`T-11`).
 use crate::config::LiveConfig;
 use crate::engine::VoiceRoute;
 use crate::journal::now_ms;
@@ -203,6 +204,9 @@ pub struct Delivery {
     /// The first send failure stops automatic delivery until a manual retry
     /// (`diktor live retry`), as the spec requires.
     halted: bool,
+    /// The stop's one final batch has been attempted. Set before the attempt,
+    /// so a second `finish` (explicit shutdown, then `Drop`) sends nothing.
+    final_attempted: bool,
 }
 
 impl Delivery {
@@ -237,12 +241,13 @@ impl Delivery {
             ),
             proactive: ProactiveGate::new(config.proactive),
             halted: false,
+            final_attempted: false,
         }
     }
 
     /// Collect new finalized segments, then push one batch when due. `force`
-    /// is the final attempt on stop: it ignores the cadence but not the
-    /// absence of new text. `None` means nothing was due.
+    /// ignores the cadence but not the absence of new text, and the stop's own
+    /// final attempt is [`Delivery::finish`]. `None` means nothing was due.
     pub fn pump(
         &mut self,
         now: Instant,
@@ -314,6 +319,43 @@ impl Delivery {
                 Err(error)
             }
         }
+    }
+
+    /// The owner's stop: exactly one last batch at the pending tail, even when
+    /// an earlier failure stopped automatic delivery. It is the same bound
+    /// socket and there is no retargeting. A failure leaves the journal and
+    /// the cursor untouched, keeps the visible error, and schedules nothing
+    /// else (`../specs/live-mode.md`, use case 5: "on an owner stop with a
+    /// still-bound session, one final batch is attempted; a failure leaves the
+    /// journal intact").
+    pub fn finish(&mut self, now: Instant, speaking: bool) -> Option<anyhow::Result<()>> {
+        if self.final_attempted {
+            return None;
+        }
+        self.final_attempted = true;
+        if let Err(error) = self.collect() {
+            let reason = format!("{error:#}");
+            self.halted = true;
+            self.state.delivery_failed(&reason);
+            return Some(Err(error));
+        }
+        self.state.delivery_pending(!self.pending.is_empty());
+        if self.pending.is_empty() {
+            return None;
+        }
+        Some(match self.attempt(now, speaking) {
+            Ok(chars) => {
+                log::info!(
+                    "Live final batch delivered: {chars} chars to {}",
+                    self.binding.session_id
+                );
+                Ok(())
+            }
+            Err(error) => {
+                self.halted = true;
+                Err(error)
+            }
+        })
     }
 
     /// Send the pending tail to the bound session. The caller decides whether
@@ -626,7 +668,7 @@ impl DeliveryHandle {
             let _ = thread.join();
         }
         let now = Instant::now();
-        if let Some(Err(error)) = lock(&self.delivery).pump(now, self.route.live_speaking(), true) {
+        if let Some(Err(error)) = lock(&self.delivery).finish(now, self.route.live_speaking()) {
             log::warn!("Live final delivery: {error:#}");
         }
     }
@@ -919,6 +961,149 @@ diktor: proactive=invite. Speak only if a question is unanswered, a fact contrad
         assert_eq!(status["delivery"]["state"], "failed");
         assert_eq!(status["delivery"]["consecutiveFailures"], 2);
         assert!(status["delivery"]["error"].is_string());
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn an_owner_stop_after_a_failure_makes_exactly_one_final_attempt() {
+        let directory = fixture("final-one");
+        let sessions = fixture("final-one-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal
+            .append_text(LiveChannel::Mic, "последний шанс")
+            .unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let mut delivery = Delivery::new(
+            run_dir,
+            &target,
+            sessions.clone(),
+            &LiveConfig::default(),
+            Arc::clone(&state),
+            Instant::now(),
+        );
+        // The session is gone: automatic delivery stops after this failure.
+        assert!(delivery.pump(Instant::now(), false, true).unwrap().is_err());
+        assert_eq!(state.status_json()["delivery"]["state"], "failed");
+
+        // It is back when the owner stops: the stop gets exactly one attempt,
+        // even though delivery is halted.
+        let listener = UnixListener::bind(&socket).unwrap();
+        delivery.finish(Instant::now(), false).unwrap().unwrap();
+        // Shutdown and Drop both call finish; the second call must not send.
+        assert!(delivery.finish(Instant::now(), false).is_none());
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).unwrap();
+        assert!(received.contains("[я] последний шанс"), "{received}");
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "the stop opened a second connection"
+        );
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_successful_final_attempt_advances_the_cursor_and_clears_the_failure() {
+        let directory = fixture("final-ok");
+        let sessions = fixture("final-ok-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal
+            .append_text(LiveChannel::Mic, "дошло на остановке")
+            .unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &LiveConfig::default(),
+            Arc::clone(&state),
+            Instant::now(),
+        );
+        assert!(delivery.pump(Instant::now(), false, true).unwrap().is_err());
+        assert_eq!(state.status_json()["delivery"]["state"], "failed");
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        delivery.finish(Instant::now(), false).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut received = String::new();
+        stream.read_to_string(&mut received).unwrap();
+        assert!(received.contains("[я] дошло на остановке"), "{received}");
+
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 1);
+        let status = state.status_json();
+        assert_eq!(status["delivery"]["state"], "delivered");
+        assert_eq!(status["delivery"]["consecutiveFailures"], 0);
+        assert!(status["delivery"]["error"].is_null());
+        // Nothing is left, so a repeated finish sends nothing.
+        assert!(delivery.finish(Instant::now(), false).is_none());
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_failed_final_attempt_leaves_the_cursor_and_the_journal_intact() {
+        let directory = fixture("final-fail");
+        let sessions = fixture("final-fail-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        journal
+            .append_text(LiveChannel::Mic, "остаётся в журнале")
+            .unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&directory.join("dead.sock"), pid);
+        let state = state_for(&run_dir, &target);
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &LiveConfig::default(),
+            Arc::clone(&state),
+            Instant::now(),
+        );
+        assert!(delivery.pump(Instant::now(), false, true).unwrap().is_err());
+        let final_result = delivery.finish(Instant::now(), false).unwrap();
+        assert!(final_result.is_err(), "a dead session must fail visibly");
+        // Shutdown and Drop both call finish; nothing is attempted again.
+        assert!(delivery.finish(Instant::now(), false).is_none());
+
+        // The journal is untouched and the cursor never moved.
+        let records = journal::read_channel(&run_dir, LiveChannel::Mic).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].text.as_deref(), Some("остаётся в журнале"));
+        assert!(!run_dir.join("delivery.json").exists(), "the cursor moved");
+        assert_eq!(undelivered_text(&run_dir).unwrap(), "остаётся в журнале");
+
+        // The visible failure and its reason stay; only the two real attempts
+        // are counted.
+        let status = state.status_json();
+        assert_eq!(status["delivery"]["state"], "failed");
+        assert_eq!(status["delivery"]["consecutiveFailures"], 2);
+        let error = status["delivery"]["error"].as_str().unwrap();
+        assert!(error.contains("сессия закрыта"), "{error}");
         fs::remove_dir_all(directory).unwrap();
         fs::remove_dir_all(sessions).unwrap();
     }
