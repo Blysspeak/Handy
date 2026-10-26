@@ -1,7 +1,8 @@
 //! The live core: two independent transcribe-cpp models, one per track, the
 //! segment boundary (300 ms of low energy below 1% of the track peak, a 1.8 s
-//! floor and a 60 s cap), the transcript journal, delivery into the bound
-//! session and the run's visible state.
+//! floor and a per-track cap: 60 s for the microphone,
+//! `[live] segment_max_sec_system` for the system track), the transcript
+//! journal, delivery into the bound session and the run's visible state.
 //!
 //! A finalized segment is journaled first and only then becomes eligible for
 //! delivery (`crate::live::delivery`).
@@ -36,7 +37,9 @@ use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, StreamOp
 pub const MIN_SEGMENT_MS: usize = 1_800;
 /// Low-energy run that closes a segment.
 pub const SILENCE_CUT_MS: usize = 300;
-/// Safety net for pause-free speech.
+/// Safety net for pause-free speech on the microphone track. The system track
+/// uses `[live] segment_max_sec_system` instead: a music bed keeps it above
+/// the low-energy cut, so every system segment would otherwise run this long.
 pub const MAX_SEGMENT_MS: usize = 60_000;
 /// RMS below this fraction of the track's running peak counts as silence.
 pub const ENERGY_FRACTION: f32 = 0.01;
@@ -84,6 +87,8 @@ pub enum SegmentEnd {
 /// delivers 30 ms frames, the system track 10 ms). Energy is always measured
 /// in 10 ms windows, and a partial window is carried into the next frame.
 pub struct SegmentDetector {
+    /// This track's safety cap in milliseconds.
+    max_segment_ms: usize,
     /// The loudest RMS seen on this track since the run started.
     peak: f32,
     carry: Vec<f32>,
@@ -91,15 +96,10 @@ pub struct SegmentDetector {
     silent_samples: usize,
 }
 
-impl Default for SegmentDetector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SegmentDetector {
-    pub fn new() -> Self {
+    pub fn new(max_segment_ms: usize) -> Self {
         Self {
+            max_segment_ms,
             peak: 0.0,
             carry: Vec::with_capacity(ENERGY_WINDOW),
             segment_samples: 0,
@@ -128,7 +128,7 @@ impl SegmentDetector {
         }
         self.carry.extend_from_slice(rest);
 
-        if self.segment_samples >= MAX_SEGMENT_MS * capture::SAMPLE_RATE / 1000 {
+        if self.segment_samples >= self.max_segment_ms * capture::SAMPLE_RATE / 1000 {
             return SegmentEnd::Close;
         }
         if self.segment_samples >= MIN_SEGMENT_MS * capture::SAMPLE_RATE / 1000
@@ -590,6 +590,9 @@ struct TrackWorker {
     model_path: PathBuf,
     backend: Backend,
     language: String,
+    /// This track's segment cap: the microphone's 60 s or the configured
+    /// system-track cap.
+    segment_max_ms: usize,
     /// `[live] live_debug`: per-feed, per-segment and per-drop timing.
     debug: bool,
 }
@@ -636,7 +639,7 @@ impl TrackWorker {
         // Audio captured during the warmup is stale by now.
         self.queue.clear();
         let mut reported_drops = self.queue.dropped();
-        let mut detector = SegmentDetector::new();
+        let mut detector = SegmentDetector::new(self.segment_max_ms);
         let mut last_feed: Option<Instant> = None;
         let mut worst_feed = Duration::ZERO;
         let mut feeds = 0_u64;
@@ -1120,6 +1123,10 @@ impl LiveManager {
             let stop = Arc::clone(&stop);
             let model_path = model_path.clone();
             let language = self.config.language.clone();
+            let segment_max_ms = match channel {
+                LiveChannel::Mic => MAX_SEGMENT_MS,
+                LiveChannel::System => self.config.live.segment_max_sec_system.saturating_mul(1000),
+            };
             let debug = self.config.live.live_debug;
             workers.push(std::thread::spawn(move || {
                 TrackWorker {
@@ -1131,6 +1138,7 @@ impl LiveManager {
                     model_path,
                     backend,
                     language,
+                    segment_max_ms,
                     debug,
                 }
                 .run();
@@ -1238,7 +1246,7 @@ mod tests {
 
     #[test]
     fn a_cut_lands_after_300ms_of_low_energy_and_never_before_1_8s() {
-        let mut detector = SegmentDetector::new();
+        let mut detector = SegmentDetector::new(MAX_SEGMENT_MS);
         // Speech loud enough to set the peak.
         assert_eq!(feed(&mut detector, 0.5, 180), None, "1.8 s of speech");
         // 290 ms of silence is not a cut.
@@ -1247,7 +1255,7 @@ mod tests {
         assert_eq!(feed(&mut detector, 0.0, 1), Some(2100));
         detector.next_segment();
         // A short phrase followed by silence waits for the 1.8 s floor.
-        let mut short = SegmentDetector::new();
+        let mut short = SegmentDetector::new(MAX_SEGMENT_MS);
         feed(&mut short, 0.5, 100); // 1 s
         assert_eq!(feed(&mut short, 0.0, 79), None, "1.79 s, no cut");
         assert_eq!(feed(&mut short, 0.0, 1), Some(1800));
@@ -1255,7 +1263,7 @@ mod tests {
 
     #[test]
     fn the_60s_cap_closes_pause_free_speech() {
-        let mut detector = SegmentDetector::new();
+        let mut detector = SegmentDetector::new(MAX_SEGMENT_MS);
         assert_eq!(feed(&mut detector, 0.5, 5_999), None, "59.99 s");
         assert_eq!(feed(&mut detector, 0.5, 1), Some(60_000));
         detector.next_segment();
@@ -1265,9 +1273,25 @@ mod tests {
     }
 
     #[test]
+    fn the_system_cap_closes_pause_free_audio_at_15s_while_the_microphone_keeps_60s() {
+        // The system track takes the configured default; a music bed keeps it
+        // loud, so the low-energy cut never fires there.
+        let configured = crate::config::LiveConfig::default().segment_max_sec_system;
+        assert_eq!(configured, 15);
+        let mut system = SegmentDetector::new(configured * 1000);
+        assert_eq!(feed(&mut system, 0.5, 1_499), None, "14.99 s");
+        assert_eq!(feed(&mut system, 0.5, 1), Some(15_000));
+
+        let mut mic = SegmentDetector::new(MAX_SEGMENT_MS);
+        assert_eq!(feed(&mut mic, 0.5, 1_499), None, "15 s is no mic cap");
+        assert_eq!(feed(&mut mic, 0.5, 3_501), None, "50 s");
+        assert_eq!(feed(&mut mic, 0.5, 1_500), Some(60_000));
+    }
+
+    #[test]
     fn frames_of_any_size_are_measured_in_10ms_windows() {
         let thirty = |amplitude: f32| vec![amplitude; FRAME * 3];
-        let mut detector = SegmentDetector::new();
+        let mut detector = SegmentDetector::new(MAX_SEGMENT_MS);
         // The microphone path delivers 30 ms frames: 60 of them are 1.8 s.
         for _ in 0..60 {
             assert_eq!(detector.observe(&thirty(0.5)), SegmentEnd::Continue);

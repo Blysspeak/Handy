@@ -2,8 +2,12 @@
 //!
 //! A batch is pushed when at least `push_min_interval_sec` have passed since
 //! the previous push **and** at least `push_min_chars` new finalized characters
-//! have accumulated. There is no silence condition and no maximum interval: if
-//! nothing new was said, nothing is sent (`../specs/live-mode.md`, use case 5).
+//! have accumulated. One batch carries at most `push_max_chars` characters:
+//! records are taken in `seq` order, a record is never split, and the first
+//! record is taken even when it alone exceeds the ceiling. The rest stays
+//! pending for the next batch. There is no silence condition and no maximum
+//! interval: if nothing new was said, nothing is sent
+//! (`../specs/live-mode.md`, use case 5).
 //!
 //! One connection per batch, newline-delimited JSON (`E-12`):
 //! `{"type":"auth","token":…}` then
@@ -200,6 +204,8 @@ pub struct Delivery {
     next_seq: BTreeMap<LiveChannel, u64>,
     cursor: Cursor,
     gate: BatchGate,
+    /// The character ceiling of one batch.
+    push_max_chars: usize,
     proactive: ProactiveGate,
     /// The first send failure stops automatic delivery until a manual retry
     /// (`diktor live retry`), as the spec requires.
@@ -239,6 +245,7 @@ impl Delivery {
                 config.push_min_chars.max(1),
                 now,
             ),
+            push_max_chars: config.push_max_chars.max(1),
             proactive: ProactiveGate::new(config.proactive),
             halted: false,
             final_attempted: false,
@@ -358,22 +365,23 @@ impl Delivery {
         })
     }
 
-    /// Send the pending tail to the bound session. The caller decides whether
-    /// a batch is due; this is the only place that talks to the socket.
+    /// Send the batch at the head of the pending tail to the bound session.
+    /// The caller decides whether a batch is due; this is the only place that
+    /// talks to the socket.
     fn attempt(&mut self, now: Instant, speaking: bool) -> anyhow::Result<usize> {
-        let chars: usize = self
-            .pending
+        let batch = batch_len(&self.pending, self.push_max_chars);
+        let chars: usize = self.pending[..batch]
             .iter()
             .filter_map(|record| record.text.as_deref())
             .map(|text| text.chars().count())
             .sum();
         let proactive = self.proactive.observe(now, speaking);
-        let content = envelope(&self.pending, proactive);
+        let content = envelope(&self.pending[..batch], proactive);
         let result = token_for(&self.sessions_dir, self.binding.pid)
             .and_then(|token| send(&self.binding, &token, &content));
         match result {
             Ok(()) => {
-                self.advance();
+                self.advance(batch);
                 self.halted = false;
                 self.state.delivery_sent(now_ms());
                 Ok(chars)
@@ -411,16 +419,35 @@ impl Delivery {
         Ok(())
     }
 
-    /// Advance the durable cursor only after a successful send.
-    fn advance(&mut self) {
-        for record in &self.pending {
+    /// Advance the durable cursor over the batch that was just sent and drop
+    /// it; records past the batch stay pending for the next push.
+    fn advance(&mut self, batch: usize) {
+        for record in &self.pending[..batch] {
             self.cursor.advance(record.channel, record.seq);
         }
         if let Err(error) = write_cursor(&self.directory, self.cursor) {
             log::warn!("Live delivery cursor not written: {error:#}");
         }
-        self.pending.clear();
+        self.pending.drain(..batch);
     }
+}
+
+/// How many pending records fit one batch: `seq` order, at most
+/// `push_max_chars` characters in total, and always at least one record. A
+/// record is never split, because the cursor is a `seq`.
+fn batch_len(pending: &[LiveJournalRecord], push_max_chars: usize) -> usize {
+    let mut chars = 0;
+    for (index, record) in pending.iter().enumerate() {
+        let len = record
+            .text
+            .as_deref()
+            .map_or(0, |text| text.chars().count());
+        if index > 0 && chars + len > push_max_chars {
+            return index;
+        }
+        chars += len;
+    }
+    pending.len()
 }
 
 fn cursor_path(directory: &Path) -> PathBuf {
@@ -807,6 +834,116 @@ diktor: proactive=invite. Speak only if a question is unanswered, a fact contrad
         assert!(!gate.ready(start + Duration::from_secs(60), 0));
         assert!(gate.ready(start + Duration::from_secs(60), 40));
         assert!(!gate.ready(start + Duration::from_secs(120), 0));
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_ceiling_and_the_rest_waits_for_the_next_one() {
+        let directory = fixture("ceiling");
+        let sessions = fixture("ceiling-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        let texts = ["a".repeat(120), "b".repeat(120), "c".repeat(120)];
+        for text in &texts {
+            journal.append_text(LiveChannel::Mic, text).unwrap();
+        }
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let config = LiveConfig {
+            push_max_chars: 300,
+            ..LiveConfig::default()
+        };
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &config,
+            Arc::clone(&state),
+            Instant::now(),
+        );
+
+        // Two records are 240 characters; the third would make 360.
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut first = String::new();
+        stream.read_to_string(&mut first).unwrap();
+        assert!(first.contains(&format!("[я] {}", texts[0])), "{first}");
+        assert!(first.contains(&format!("[я] {}", texts[1])), "{first}");
+        assert!(!first.contains("[я] cccc"), "{first}");
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 2);
+
+        // The remaining record goes on its own.
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut second = String::new();
+        stream.read_to_string(&mut second).unwrap();
+        assert!(second.contains(&format!("[я] {}", texts[2])), "{second}");
+        assert!(!second.contains("[я] aaaa"), "{second}");
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 3);
+        assert!(delivery.pump(Instant::now(), false, true).is_none());
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
+    }
+
+    #[test]
+    fn a_record_longer_than_the_ceiling_goes_whole_and_alone() {
+        let directory = fixture("over-ceiling");
+        let sessions = fixture("over-ceiling-sessions");
+        let pid = std::process::id();
+        token_fixture(&sessions, pid, "token");
+        let socket = directory.join("s.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut journal = LiveJournal::open(&directory, "1-2").unwrap();
+        let long = "x".repeat(120);
+        journal.append_text(LiveChannel::Mic, &long).unwrap();
+        journal.append_text(LiveChannel::Mic, "короткая").unwrap();
+        let run_dir = journal.directory().to_path_buf();
+        drop(journal);
+
+        let target = target(&socket, pid);
+        let state = state_for(&run_dir, &target);
+        let config = LiveConfig {
+            push_max_chars: 50,
+            ..LiveConfig::default()
+        };
+        let mut delivery = Delivery::new(
+            run_dir.clone(),
+            &target,
+            sessions.clone(),
+            &config,
+            Arc::clone(&state),
+            Instant::now(),
+        );
+
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut first = String::new();
+        stream.read_to_string(&mut first).unwrap();
+        assert!(first.contains(&format!("[я] {long}")), "{first}");
+        assert!(!first.contains("короткая"), "{first}");
+        let cursor: Cursor =
+            serde_json::from_str(&fs::read_to_string(run_dir.join("delivery.json")).unwrap())
+                .unwrap();
+        assert_eq!(cursor.mic, 1, "the cursor advances past the long record");
+
+        delivery.pump(Instant::now(), false, true).unwrap().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut second = String::new();
+        stream.read_to_string(&mut second).unwrap();
+        assert!(second.contains("[я] короткая"), "{second}");
+        fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(sessions).unwrap();
     }
 
     #[test]

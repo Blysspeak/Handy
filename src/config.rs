@@ -58,6 +58,12 @@ pub struct LiveConfig {
     pub push_min_interval_sec: u64,
     /// At least this many new characters accumulated since the last push.
     pub push_min_chars: usize,
+    /// At most this many characters in one batch. A record is never split and
+    /// the first record is always taken, even when it is longer.
+    pub push_max_chars: usize,
+    /// Segment cap for the system track. A music bed never leaves 300 ms of
+    /// low energy, so system segments would otherwise always run to 60 s.
+    pub segment_max_sec_system: usize,
     /// The assistant may speak on its own after a batch (`off`, `silent` or
     /// `invite` is derived from this and the owner's speech state).
     pub proactive: bool,
@@ -76,6 +82,8 @@ impl Default for LiveConfig {
             sink: String::new(),
             push_min_interval_sec: 10,
             push_min_chars: 40,
+            push_max_chars: 300,
+            segment_max_sec_system: 15,
             proactive: true,
             journal_dir: String::new(),
             live_debug: false,
@@ -451,8 +459,12 @@ mod tests {
         assert_eq!(config.live, LiveConfig::default());
         assert_eq!(config.live.push_min_interval_sec, 10);
         assert_eq!(config.live.push_min_chars, 40);
+        assert_eq!(config.live.push_max_chars, 300);
+        assert_eq!(config.live.segment_max_sec_system, 15);
         assert!(config.live.proactive);
 
+        // A `[live]` section written before the batch ceiling and the system
+        // cap existed keeps parsing and takes both defaults.
         let config: Config = toml::from_str(
             "[live]\n\
              session = \"abc\"\n\
@@ -474,7 +486,7 @@ mod tests {
                 push_min_chars: 50,
                 proactive: false,
                 journal_dir: "/tmp/j".into(),
-                live_debug: false,
+                ..LiveConfig::default()
             }
         );
         // deny_unknown_fields reaches into the section; silence is no longer a
@@ -491,18 +503,23 @@ mod tests {
         let config: Config = toml::from_str("").unwrap();
         let live = config.live;
         assert_eq!((live.push_min_interval_sec, live.push_min_chars), (10, 40));
+        assert_eq!(live.push_max_chars, 300);
+        assert_eq!(live.segment_max_sec_system, 15);
         assert!(live.proactive);
         // Printed with `--nocapture` as the resolved section of a config
         // parsed with defaults.
         println!(
             "[live]\nsession = {:?}\nmic = {:?}\nsink = {:?}\n\
-             push_min_interval_sec = {}\npush_min_chars = {}\n\
+             push_min_interval_sec = {}\npush_min_chars = {}\npush_max_chars = {}\n\
+             segment_max_sec_system = {}\n\
              proactive = {}\njournal_dir = {:?}",
             live.session,
             live.mic,
             live.sink,
             live.push_min_interval_sec,
             live.push_min_chars,
+            live.push_max_chars,
+            live.segment_max_sec_system,
             live.proactive,
             live.journal_dir
         );
