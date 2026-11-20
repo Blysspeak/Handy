@@ -127,6 +127,18 @@ fn send_session(target: &LiveTarget, sessions_dir: &Path, text: &str) -> Result<
 /// Test safety net: with `DIKTOR_ONLY_WINDOW=<Hyprland window address>` set,
 /// every paste and Enter aimed at any other window is refused before the
 /// helper is asked (the helper still checks focus itself).
+/// Whether voice mode ignores the window with this `app_id`.
+fn is_ignored_app(app_id: &str, ignore_apps: &[String]) -> bool {
+    ignore_apps
+        .iter()
+        .any(|app| app.eq_ignore_ascii_case(app_id))
+}
+
+/// Whether the window delivery presses Enter for a batch aimed at `app_id`.
+fn should_press_enter(send_enter: bool, app_id: &str, ignore_apps: &[String]) -> bool {
+    send_enter && !is_ignored_app(app_id, ignore_apps)
+}
+
 fn only_window_allows(target: &Target) -> Result<(), String> {
     match std::env::var("DIKTOR_ONLY_WINDOW") {
         Ok(only) if only != target.id => {
@@ -166,6 +178,16 @@ pub struct VoiceSessionManager {
     dictation: Mutex<Option<DictationChoice>>,
     /// What the bar file reports: the current or next run's delivery.
     dictation_bar: Mutex<DictationBar>,
+    /// `voice_send_enter`: press Enter after a window delivery.
+    send_enter: bool,
+    /// `voice_ignore_apps`: no paste and no Enter while these are focused.
+    ignore_apps: Vec<String>,
+}
+
+/// Window-delivery settings from the config.
+pub struct DeliveryOptions {
+    pub send_enter: bool,
+    pub ignore_apps: Vec<String>,
 }
 
 impl VoiceSessionManager {
@@ -176,6 +198,7 @@ impl VoiceSessionManager {
         runtime: PathBuf,
         rewrite: Option<Rewrite>,
         mode: Arc<ModeGuard>,
+        options: DeliveryOptions,
     ) -> Arc<Self> {
         let manager = Arc::new(Self {
             audio,
@@ -192,6 +215,8 @@ impl VoiceSessionManager {
             mode,
             dictation: Mutex::new(None),
             dictation_bar: Mutex::new(DictationBar::default()),
+            send_enter: options.send_enter,
+            ignore_apps: options.ignore_apps,
         });
         manager.reload_rescue();
         manager
@@ -425,7 +450,16 @@ impl VoiceSessionManager {
                 self.journal_finals(&queue, &mut in_flight);
                 match &delivery {
                     RunDelivery::Window => {
-                        if let Some(bridge) = &bridge {
+                        if is_ignored_app(&request.target.app_id, &self.ignore_apps) {
+                            log::info!(
+                                "Voice phrase {} ignored: app_id={} is in voice_ignore_apps",
+                                request.phrase,
+                                request.target.app_id
+                            );
+                            self.journal_ignored(&request, &mut in_flight);
+                            // Advances the queue like a paste, so no fault.
+                            queue.paste_done(request.generation, request.phrase, Ok(()));
+                        } else if let Some(bridge) = &bridge {
                             let began = Instant::now();
                             let result = if self.generation.load(Ordering::Acquire)
                                 == request.generation
@@ -464,8 +498,17 @@ impl VoiceSessionManager {
                 match &delivery {
                     RunDelivery::Window => {
                         if let (Some(bridge), Some(request)) = (&bridge, queue.take_submit()) {
-                            let result = if self.generation.load(Ordering::Acquire)
-                                == request.generation
+                            let result = if !should_press_enter(
+                                self.send_enter,
+                                &request.target.app_id,
+                                &self.ignore_apps,
+                            ) {
+                                log::info!(
+                                    "Voice Enter skipped (voice_send_enter=false or app_id={} ignored)",
+                                    request.target.app_id
+                                );
+                                Ok(())
+                            } else if self.generation.load(Ordering::Acquire) == request.generation
                                 && queue.active()
                             {
                                 only_window_allows(&request.target).and_then(|()| {
@@ -577,6 +620,24 @@ impl VoiceSessionManager {
                 Ok(()) => in_flight.push(phrase),
                 Err(error) => log::error!("Voice phrase {phrase} not journaled: {error}"),
             }
+        }
+    }
+
+    /// An ignored phrase: settled as `ignored_app`, never offered by the popup.
+    fn journal_ignored(&self, request: &PasteRequest, in_flight: &mut Vec<u64>) {
+        let before = in_flight.len();
+        in_flight.retain(|phrase| *phrase != request.phrase);
+        if in_flight.len() == before {
+            return;
+        }
+        if let Err(error) =
+            self.journal
+                .ignored(request.generation, request.phrase, &request.target)
+        {
+            log::error!(
+                "Voice phrase {} outcome not journaled: {error}",
+                request.phrase
+            );
         }
     }
 
@@ -756,6 +817,24 @@ impl VoiceSessionManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ignored_app_matches_exactly_ignoring_case() {
+        let apps = vec!["org.telegram.desktop".to_string(), "TelegramDesktop".into()];
+        assert!(is_ignored_app("org.telegram.desktop", &apps));
+        assert!(is_ignored_app("telegramdesktop", &apps));
+        assert!(!is_ignored_app("org.telegram", &apps));
+        assert!(!is_ignored_app("kitty", &apps));
+        assert!(!is_ignored_app("org.telegram.desktop", &[]));
+    }
+
+    #[test]
+    fn enter_needs_the_setting_and_a_window_not_ignored() {
+        let apps = vec!["org.telegram.desktop".to_string()];
+        assert!(should_press_enter(true, "kitty", &apps));
+        assert!(!should_press_enter(false, "kitty", &apps));
+        assert!(!should_press_enter(true, "org.telegram.desktop", &apps));
+    }
+
     /// A manager whose model and microphone are never opened: the mode guard
     /// refuses before any device work. Each test gets its own journal
     /// directory: tests run in parallel and SQLite cannot share one file.
@@ -777,7 +856,18 @@ mod tests {
             route,
         );
         let journal = Arc::new(Journal::open(&directory, 30, 1_000).unwrap());
-        VoiceSessionManager::new(audio, transcription, journal, directory, None, mode)
+        VoiceSessionManager::new(
+            audio,
+            transcription,
+            journal,
+            directory,
+            None,
+            mode,
+            DeliveryOptions {
+                send_enter: true,
+                ignore_apps: Vec::new(),
+            },
+        )
     }
 
     #[test]

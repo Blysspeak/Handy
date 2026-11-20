@@ -413,6 +413,10 @@ fn daemon(config_path: PathBuf, input_wav: Option<PathBuf>) -> anyhow::Result<Ex
             }
         })),
         Arc::clone(&mode),
+        voice_session::DeliveryOptions {
+            send_enter: config.voice_send_enter,
+            ignore_apps: config.voice_ignore_apps.clone(),
+        },
     );
     manager.initialize();
     let live = live::runner::LiveManager::new(

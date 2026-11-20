@@ -37,6 +37,12 @@ pub struct Config {
     /// `auto`: Claude's glossary additions apply at once; `suggest`: they wait
     /// for `diktor glossary approve`.
     pub claude_glossary: String,
+    /// Voice mode, delivery into the active window: press Enter after the
+    /// pasted phrase and a short silence. `false` only pastes.
+    pub voice_send_enter: bool,
+    /// Window `app_id`s (exact, case-insensitive) voice mode ignores: while
+    /// one is focused, phrases are not pasted and Enter is not pressed.
+    pub voice_ignore_apps: Vec<String>,
     /// `diktor say`: engine, voice, speed.
     pub tts: crate::tts::TtsConfig,
     /// Live mode: bound session, audio sources, delivery cadence and journal.
@@ -120,6 +126,8 @@ impl Default for Config {
             vocabulary_skip: vec!["src".into(), "archive".into(), "spec-kit".into()],
             fuzzy_terms: true,
             claude_glossary: "auto".into(),
+            voice_send_enter: true,
+            voice_ignore_apps: Vec::new(),
             tts: crate::tts::TtsConfig::default(),
             live: LiveConfig::default(),
         }
@@ -449,6 +457,19 @@ mod tests {
         assert_eq!(config.backend, defaults.backend);
         assert_eq!(config.keep_days, defaults.keep_days);
         assert_eq!(config.keep_phrases, defaults.keep_phrases);
+        assert!(defaults.voice_send_enter);
+        assert!(
+            !toml::from_str::<Config>("voice_send_enter = false")
+                .unwrap()
+                .voice_send_enter
+        );
+        assert!(defaults.voice_ignore_apps.is_empty());
+        assert_eq!(
+            toml::from_str::<Config>("voice_ignore_apps = [\"org.telegram.desktop\"]")
+                .unwrap()
+                .voice_ignore_apps,
+            ["org.telegram.desktop"]
+        );
         assert_eq!(config.tts, defaults.tts);
         assert_eq!(config.live, defaults.live);
     }

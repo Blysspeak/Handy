@@ -159,6 +159,9 @@ pub struct PhraseRow {
     pub corrected: Option<String>,
 }
 
+/// `reason` of a phrase voice mode skipped on purpose.
+const IGNORED_APP: &str = "ignored_app";
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -567,6 +570,18 @@ impl Journal {
         self.settle(session, phrase, "failed", Some(reason), target)
     }
 
+    /// Phrase aimed at a window voice mode ignores: failed so it is still
+    /// reachable by `last_undelivered`, but dismissed and not `waiting`.
+    pub fn ignored(&self, session: u64, phrase: u64, target: &Target) -> rusqlite::Result<()> {
+        self.settle(session, phrase, "failed", Some(IGNORED_APP), Some(target))?;
+        lock(&self.connection).execute(
+            "UPDATE phrases SET dismissed_at = settled_at
+             WHERE run = ?1 AND session = ?2 AND phrase = ?3",
+            params![self.run, session, phrase],
+        )?;
+        Ok(())
+    }
+
     fn select(&self, filter: &str, limit: i64) -> rusqlite::Result<Vec<Phrase>> {
         let connection = lock(&self.connection);
         let mut statement = connection.prepare(&format!(
@@ -589,7 +604,10 @@ impl Journal {
 
     /// Failed and not copied yet, oldest first.
     pub fn waiting(&self) -> rusqlite::Result<Vec<Phrase>> {
-        self.select("status = 'failed' AND copied_at IS NULL", i64::MAX)
+        self.select(
+            "status = 'failed' AND copied_at IS NULL AND reason IS NOT 'ignored_app'",
+            i64::MAX,
+        )
     }
 
     /// What the bar popup offers: waiting and not dismissed, oldest first.
@@ -734,6 +752,22 @@ mod tests {
         assert_eq!(journal.outcome(1, 1), Some(("delivered".into(), None)));
         assert!(journal.waiting().unwrap().is_empty());
         assert!(journal.last_undelivered(5).unwrap().is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ignored_phrase_is_not_waiting_nor_in_the_popup_but_stays_reachable() {
+        let path = database("ignored");
+        let journal = Journal::open_at(&path, "run-a".into(), 30, 1000).unwrap();
+        journal.phrase(1, 1, "мусор", None, None).unwrap();
+        journal.ignored(1, 1, &target("0xA")).unwrap();
+        assert_eq!(
+            journal.outcome(1, 1),
+            Some(("failed".into(), Some("ignored_app".into())))
+        );
+        assert!(journal.waiting().unwrap().is_empty());
+        assert!(journal.rescue().unwrap().is_empty());
+        assert_eq!(journal.last_undelivered(5).unwrap().len(), 1);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

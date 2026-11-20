@@ -45,6 +45,15 @@ fuzzy_terms = true
 # `diktor glossary approve <spoken>`.
 claude_glossary = "auto"
 
+# Voice mode, delivery into the active window: after the pasted phrase and a
+# short silence diktor presses Enter. false only pastes; Enter is yours.
+voice_send_enter = true
+
+# While a window with one of these app_ids (exact, any case) is focused, voice
+# mode keeps listening but pastes nothing and presses no Enter. Such phrases
+# stay in the journal as ignored_app and are not offered by the popup.
+voice_ignore_apps = []
+
 # `diktor say`: text to speech (English lessons). While diktor speaks, voice
 # mode hears silence, so its own voice is never typed.
 [tts]
