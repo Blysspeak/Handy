@@ -3,6 +3,7 @@
 //! `drive_voice_session`, `run_voice_worker`, `voice_language`) is the Handy
 //! fork's `managers/transcription.rs` voice path, moved here unchanged; the
 //! model slot below replaces Handy's model manager and settings.
+use crate::tiny::{is_tinyasr, TinyModel, TinyVoiceEngine};
 use crate::voice_session::state::{lock as voice_lock, VoiceCommand, VoiceQueue};
 use anyhow::Result;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,12 +23,12 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-trait VoicePhraseStream {
+pub(crate) trait VoicePhraseStream {
     fn feed(&mut self, pcm: &[f32]) -> Result<(String, String)>;
     fn finalize(&mut self) -> Result<String>;
 }
 
-trait VoiceEngine {
+pub(crate) trait VoiceEngine {
     fn begin(&mut self) -> Result<Box<dyn VoicePhraseStream + '_>>;
 }
 
@@ -260,10 +261,16 @@ pub fn init_transcribe_backend() {
     }
 }
 
+/// A loaded recogniser: GGUF files run in transcribe-cpp, `.tzf` in tinyasr.
+enum Loaded {
+    Cpp(Session),
+    Tiny(Box<TinyModel>),
+}
+
 /// The loaded model. `Leased` while a voice session holds the session.
 enum Slot {
     Loading,
-    Ready(Session),
+    Ready(Loaded),
     Leased,
     /// Load failed; the next voice session retries and reports the real cause.
     Failed(String),
@@ -340,7 +347,7 @@ impl Transcriber {
         Ok(())
     }
 
-    fn load(&self) -> Result<Session> {
+    fn load(&self) -> Result<Loaded> {
         let began = Instant::now();
         let model_path = self.model_path();
         log::info!(
@@ -348,6 +355,12 @@ impl Transcriber {
             model_path.display(),
             self.backend
         );
+        if is_tinyasr(&model_path) {
+            let model = TinyModel::load(&model_path)?;
+            *voice_lock(&self.languages) = model.languages();
+            log::info!("tinyasr model loaded in {:?}", began.elapsed());
+            return Ok(Loaded::Tiny(Box::new(model)));
+        }
         let model = Model::load_with(
             &model_path,
             &ModelOptions {
@@ -369,7 +382,7 @@ impl Transcriber {
             model.backend(),
             caps.languages.len()
         );
-        Ok(session)
+        Ok(Loaded::Cpp(session))
     }
 
     pub fn language(&self) -> String {
@@ -472,18 +485,33 @@ impl Transcriber {
         let Some(session) = lease.session.as_mut() else {
             anyhow::bail!("No model loaded");
         };
-        let caps = session.model().capabilities();
-        // An unsupported language fails here, before readiness.
-        voice_language(&self.language(), &caps.languages)?;
-        drive_voice_session(
-            &mut CppVoiceEngine {
-                session,
-                language: &self.language,
-                languages: caps.languages,
-            },
-            queue,
-            ready,
-        )
+        match session {
+            Loaded::Cpp(session) => {
+                let caps = session.model().capabilities();
+                // An unsupported language fails here, before readiness.
+                voice_language(&self.language(), &caps.languages)?;
+                drive_voice_session(
+                    &mut CppVoiceEngine {
+                        session,
+                        language: &self.language,
+                        languages: caps.languages,
+                    },
+                    queue,
+                    ready,
+                )
+            }
+            Loaded::Tiny(model) => {
+                voice_language(&self.language(), &model.languages())?;
+                drive_voice_session(
+                    &mut TinyVoiceEngine {
+                        model,
+                        language: &self.language,
+                    },
+                    queue,
+                    ready,
+                )
+            }
+        }
     }
 
     pub fn end_voice_session(&self, queue: &VoiceQueue) {
@@ -499,7 +527,7 @@ impl Transcriber {
 /// included; a failed reload leaves `Failed` so the next toggle retries.
 struct Lease<'a> {
     transcriber: &'a Transcriber,
-    session: Option<Session>,
+    session: Option<Loaded>,
 }
 
 impl Drop for Lease<'_> {

@@ -13,6 +13,7 @@ mod ipc;
 mod journal;
 mod live;
 mod models;
+mod tiny;
 mod tts;
 mod vocabulary;
 mod voice_session;

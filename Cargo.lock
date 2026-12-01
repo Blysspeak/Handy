@@ -314,6 +314,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "tinyasr",
  "toml",
  "transcribe-cpp",
  "vad-rs",
@@ -1382,6 +1383,10 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "toml"

@@ -1092,7 +1092,7 @@ impl LiveManager {
             .filter(|sink| !sink.is_empty())
             .unwrap_or_else(|| self.config.live.sink.clone());
         let system_target = capture::resolve_target(&sink_requested)?;
-        let model_path = self.config.model_path()?;
+        let model_path = self.config.live_model_path()?;
         let backend = self.config.backend()?;
         let vad_model = self.config.vad_model()?;
         wait_for_model_idle(&self.dictation_model, START_TIMEOUT)?;

@@ -313,6 +313,20 @@ impl Config {
             })
     }
 
+    /// Live runs transcribe-cpp only: with a tinyasr dictation model it keeps
+    /// the default GGUF model.
+    pub fn live_model_path(&self) -> anyhow::Result<PathBuf> {
+        let path = self.model_path()?;
+        if !crate::tiny::is_tinyasr(&path) {
+            return Ok(path);
+        }
+        let fallback = Config {
+            model: DEFAULT_MODEL.to_string(),
+            ..self.clone()
+        };
+        fallback.model_path()
+    }
+
     pub fn backend(&self) -> anyhow::Result<transcribe_cpp::Backend> {
         use transcribe_cpp::Backend;
         match self.backend.as_str() {

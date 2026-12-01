@@ -86,7 +86,10 @@ fn installed_files() -> Vec<(String, PathBuf, u64)> {
             let Ok(meta) = std::fs::metadata(&path) else {
                 continue;
             };
-            if !meta.is_file() || !name.ends_with(".gguf") || found.iter().any(|f| f.0 == name) {
+            if !meta.is_file()
+                || !(name.ends_with(".gguf") || name.ends_with(".tzf"))
+                || found.iter().any(|f| f.0 == name)
+            {
                 continue;
             }
             found.push((name, path, meta.len()));
@@ -124,7 +127,10 @@ pub fn list(config: &Config) -> anyhow::Result<Vec<ModelEntry>> {
             continue;
         }
         entries.push(ModelEntry {
-            name: name.trim_end_matches(".gguf").to_string(),
+            name: name
+                .trim_end_matches(".gguf")
+                .trim_end_matches(".tzf")
+                .to_string(),
             quant: String::new(),
             size_bytes: size,
             languages: Vec::new(),

@@ -21,6 +21,9 @@ rustfft = "6.4.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"
+# GPL-3.0: a binary built with it may only be distributed under the GPL.
+# A local checkout: the upstream history is ~800 MB, too big for a git dependency.
+tinyasr = { path = "/home/blyss/workSpace/project/tinyasr" }
 toml = "0.9"
 vad-rs = { git = "https://github.com/cjpais/vad-rs", default-features = false }
 # Same posture as the Handy fork on Linux: shared libtranscribe plus loadable
