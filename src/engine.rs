@@ -593,7 +593,7 @@ mod voice_pipeline_tests {
     fn automatic_boundary(queue: &VoiceQueue) {
         queue.speech_activity(true);
         queue.speech_activity(false);
-        queue.feed(&vec![0.; 16_000]);
+        queue.feed(&vec![0.; crate::voice_session::state::SILENCE_SAMPLES]);
         let phrase = queue.reserve_silence_boundary().expect("boundary");
         queue.commit_boundary();
         queue.set_target(phrase, target());
@@ -896,7 +896,7 @@ mod voice_pipeline_tests {
                 }
                 queue.speech_activity(true);
                 queue.speech_activity(false);
-                queue.feed(&vec![0.; 16_000]);
+                queue.feed(&vec![0.; crate::voice_session::state::SILENCE_SAMPLES]);
                 let Some(phrase) = queue.reserve_silence_boundary() else {
                     anyhow::bail!("Native phrase boundary refused");
                 };

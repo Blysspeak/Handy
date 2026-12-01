@@ -50,7 +50,16 @@ impl VoiceEngine for TinyVoiceEngine<'_> {
         // `auto` (None) lets the model choose among all of its languages.
         let allowed: Vec<&str> = language.as_deref().into_iter().collect();
         Ok(Box::new(TinyStream {
-            session: Session::new(&self.model.0, &allowed, Options::default()),
+            session: Session::new(
+                &self.model.0,
+                &allowed,
+                Options {
+                    // The voice session finds the end of the phrase: pauses to think
+                    // must not write a full stop in the middle of it.
+                    hold_pauses: true,
+                    ..Options::default()
+                },
+            ),
             committed: String::new(),
             tentative: String::new(),
         }))
@@ -91,8 +100,19 @@ impl VoicePhraseStream for TinyStream<'_> {
     fn finalize(&mut self) -> Result<String> {
         let events = self.session.finish();
         self.apply(events);
-        Ok(std::mem::take(&mut self.committed))
+        Ok(drop_stop_after_number(std::mem::take(&mut self.committed)))
     }
+}
+
+/// "20." at the end of a phrase: the owner does not want a full stop there.
+fn drop_stop_after_number(mut text: String) -> String {
+    let number = text
+        .strip_suffix('.')
+        .is_some_and(|rest| rest.ends_with(|c: char| c.is_ascii_digit()));
+    if number {
+        text.pop();
+    }
+    text
 }
 
 fn append(text: &mut String, words: &[Word]) {
@@ -123,6 +143,15 @@ mod tests {
         append(&mut text, &[word("Привет,", false), word("мир", false)]);
         append(&mut text, &[word("!", true)]);
         assert_eq!(text, "Привет, мир!");
+    }
+
+    #[test]
+    fn a_phrase_ending_in_a_number_gets_no_full_stop() {
+        let end = |text: &str| drop_stop_after_number(text.into());
+        assert_eq!(end("15+15 получается 30."), "15+15 получается 30");
+        assert_eq!(end("Минус 5 градусов."), "Минус 5 градусов.");
+        assert_eq!(end("30..."), "30...");
+        assert_eq!(end("Сколько, 30?"), "Сколько, 30?");
     }
 
     #[test]

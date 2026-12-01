@@ -5,7 +5,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const MAX_BACKLOG_SAMPLES: usize = 16_000 * 20;
-const SILENCE_SAMPLES: usize = 16_000;
+/// Silence that ends a phrase: 1.5 s, the owner pauses to think mid-phrase.
+pub(crate) const SILENCE_SAMPLES: usize = 16_000 * 3 / 2;
 /// Captured non-speech audio after the last paste before one Enter.
 const SEND_SILENCE_SAMPLES: usize = 16_000 / 4;
 /// Fragments with fewer letters/digits are VAD noise ("Б"), never pasted.
@@ -440,7 +441,7 @@ impl VoiceQueue {
     }
 
     /// Runs in the recorder consumer after pre-marker frames and resampler flush.
-    /// The reservation already measured one second of silence and is final:
+    /// The reservation already measured the whole silence and is final:
     /// re-validating speech here let a single VAD flicker during the focus
     /// query cancel the commit and restart the countdown in a loop.
     pub fn commit_boundary(&self) {
@@ -1070,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_auto_send_requires_exactly_16000_silent_samples_after_actual_speech() {
+    fn voice_auto_send_requires_exactly_the_silence_threshold_after_actual_speech() {
         let q = queue();
         silence(&q, SILENCE_SAMPLES);
         assert_eq!(q.snapshot().silence_remaining_ms, None);
@@ -1079,10 +1080,10 @@ mod tests {
         q.feed(&[1.]);
         assert_eq!(q.snapshot().silence_remaining_ms, None);
         silence(&q, 1);
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(1000));
-        silence(&q, 7_999);
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(500));
-        silence(&q, 7_999);
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(1500));
+        silence(&q, SILENCE_SAMPLES / 2 - 1);
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(750));
+        silence(&q, SILENCE_SAMPLES / 2 - 1);
         assert_eq!(q.snapshot().silence_remaining_ms, Some(1));
         assert!(q.reserve_silence_boundary().is_none());
         silence(&q, 1);
@@ -1111,15 +1112,15 @@ mod tests {
         let q = queue();
         q.speech_activity(true);
         q.feed(&[1.]);
-        silence(&q, 15_999);
+        silence(&q, SILENCE_SAMPLES - 1);
         assert_eq!(q.snapshot().silence_remaining_ms, Some(1));
         q.speech_activity(true);
         assert_eq!(q.snapshot().silence_remaining_ms, None);
         q.feed(&[2.]);
         silence(&q, 1);
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(1000));
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(1500));
         assert!(q.reserve_silence_boundary().is_none());
-        silence(&q, 15_999);
+        silence(&q, SILENCE_SAMPLES - 1);
         assert_eq!(q.reserve_silence_boundary(), Some(1));
         assert!(q.reserve_silence_boundary().is_none());
         assert_eq!(q.snapshot().silence_remaining_ms, None);
@@ -1267,7 +1268,7 @@ mod tests {
         q.paste_done(7, 2, Ok(()));
         assert_eq!(q.snapshot().phrase, 3);
         assert_eq!(lock(&q.inner).input_samples, SILENCE_SAMPLES + 1);
-        silence(&q, 15_999);
+        silence(&q, SILENCE_SAMPLES - 1);
         assert!(q.reserve_silence_boundary().is_none());
         silence(&q, 1);
         assert!(q.reserve_silence_boundary().is_some());
@@ -1313,7 +1314,7 @@ mod tests {
         let q = queue();
         q.partial(7, 1, "inferred text".into(), String::new());
         let idle_revision = q.snapshot().revision;
-        silence(&q, 8000);
+        silence(&q, SILENCE_SAMPLES / 2);
         assert_eq!(q.snapshot().silence_remaining_ms, None);
         assert_eq!(q.snapshot().revision, idle_revision);
         q.speech_activity(true);
@@ -1323,22 +1324,22 @@ mod tests {
         let revision = q.snapshot().revision;
         q.feed(&[0.]);
         assert_eq!(q.snapshot().revision, revision + 1);
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(1000));
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(1500));
         q.feed(&[0.]);
         assert_eq!(q.snapshot().revision, revision + 1);
-        q.feed(&vec![0.; 7998]);
+        q.feed(&vec![0.; SILENCE_SAMPLES / 2 - 2]);
         assert_eq!(q.snapshot().revision, revision + 2);
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(500));
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(750));
         assert_eq!(q.snapshot().committed, "inferred text");
         while !lock(&q.inner).commands.is_empty() {
             assert!(matches!(q.recv(), VoiceCommand::Feed { .. }));
         }
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(500));
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(750));
         assert_eq!(q.snapshot().revision, revision + 2);
         q.partial(7, 1, "later inference".into(), " partial".into());
         q.finalized(7, 1, "no boundary yet".into());
-        assert_eq!(q.snapshot().silence_remaining_ms, Some(500));
-        q.feed(&vec![0.; 8000]);
+        assert_eq!(q.snapshot().silence_remaining_ms, Some(750));
+        q.feed(&vec![0.; SILENCE_SAMPLES / 2]);
         assert_eq!(q.snapshot().silence_remaining_ms, Some(0));
         let revision = q.snapshot().revision;
         q.feed(&[0.; 32]);
@@ -1353,10 +1354,10 @@ mod tests {
             q.armed();
             q.speech_activity(true);
             q.feed(&[1.]);
-            silence(&q, 8000);
+            silence(&q, SILENCE_SAMPLES / 2);
             assert_eq!(q.snapshot().silence_remaining_ms, None);
             q.ready();
-            assert_eq!(q.snapshot().silence_remaining_ms, Some(500));
+            assert_eq!(q.snapshot().silence_remaining_ms, Some(750));
             if fault {
                 q.fault("microphone");
                 assert_eq!(q.snapshot().status, Status::Error);
@@ -1375,15 +1376,15 @@ mod tests {
         let q = queue();
         q.speech_activity(true);
         q.feed(&[1.]);
-        silence(&q, 8000);
-        silence(&q, 8000);
+        silence(&q, SILENCE_SAMPLES / 2);
+        silence(&q, SILENCE_SAMPLES / 2);
         let phrase = q.reserve_silence_boundary().unwrap();
         assert_eq!(q.snapshot().silence_remaining_ms, None);
         q.commit_boundary();
         q.set_target(phrase, target("A"));
         q.speech_activity(true);
         q.feed(&[2.]);
-        silence(&q, 8000);
+        silence(&q, SILENCE_SAMPLES / 2);
         assert_eq!(q.snapshot().silence_remaining_ms, None);
         q.finalized(7, 1, "first".into());
         assert!(q.take_paste().is_some());
@@ -1395,7 +1396,7 @@ mod tests {
         assert_eq!(q.snapshot().silence_remaining_ms, None);
     }
 
-    /// Speech, 1 s silence, finalize and a successful paste into `target_id`.
+    /// Speech, silence, finalize and a successful paste into `target_id`.
     fn pasted_phrase(q: &VoiceQueue, phrase: u64, target_id: &str, text: &str) -> String {
         q.speech_activity(true);
         q.feed(&[1.]);
