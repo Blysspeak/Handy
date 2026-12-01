@@ -129,9 +129,14 @@ fn send_session(target: &LiveTarget, sessions_dir: &Path, text: &str) -> Result<
 /// helper is asked (the helper still checks focus itself).
 /// Whether voice mode ignores the window with this `app_id`.
 fn is_ignored_app(app_id: &str, ignore_apps: &[String]) -> bool {
-    ignore_apps
-        .iter()
-        .any(|app| app.eq_ignore_ascii_case(app_id))
+    // Telegram appends an instance suffix to its id ("org.telegram.desktop._5ef0..."),
+    // so an entry also covers what follows it after a dot.
+    let app_id = app_id.to_ascii_lowercase();
+    ignore_apps.iter().any(|app| {
+        app_id
+            .strip_prefix(&app.to_ascii_lowercase())
+            .is_some_and(|rest| rest.is_empty() || (!app.is_empty() && rest.starts_with('.')))
+    })
 }
 
 /// Whether the window delivery presses Enter for a batch aimed at `app_id`.
@@ -822,6 +827,11 @@ mod tests {
         let apps = vec!["org.telegram.desktop".to_string(), "TelegramDesktop".into()];
         assert!(is_ignored_app("org.telegram.desktop", &apps));
         assert!(is_ignored_app("telegramdesktop", &apps));
+        assert!(is_ignored_app(
+            "org.telegram.desktop._5ef0a0ce6dba469e3dac5840028bcd6c",
+            &apps
+        ));
+        assert!(!is_ignored_app("org.telegram.desktopx", &apps));
         assert!(!is_ignored_app("org.telegram", &apps));
         assert!(!is_ignored_app("kitty", &apps));
         assert!(!is_ignored_app("org.telegram.desktop", &[]));
