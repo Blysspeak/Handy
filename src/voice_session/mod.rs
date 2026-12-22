@@ -157,6 +157,10 @@ fn only_window_allows(target: &Target) -> Result<(), String> {
     }
 }
 
+/// Pause before a dead helper is replaced; doubles after every failed start.
+const HELPER_RESTART_MIN: Duration = Duration::from_secs(1);
+const HELPER_RESTART_MAX: Duration = Duration::from_secs(60);
+
 /// Owns persistent voice lifecycle (the Handy fork's `VoiceSessionManager`
 /// without the Tauri app and overlay). Model work and desktop IPC never run
 /// on the audio thread; stopping invalidates permission to paste synchronously.
@@ -235,41 +239,70 @@ impl VoiceSessionManager {
     /// Starts the desktop helper (Hyprland or KDE, from XDG_CURRENT_DESKTOP).
     pub fn initialize(self: &Arc<Self>) {
         let manager = Arc::clone(self);
-        std::thread::spawn(move || {
-            let weak = Arc::downgrade(&manager);
-            match DesktopBridge::start(move |event, _target| {
-                let Some(manager) = weak.upgrade() else {
-                    return;
+        std::thread::spawn(move || manager.start_desktop());
+    }
+
+    /// One helper start; `true` when the helper is ready.
+    fn start_desktop(self: &Arc<Self>) -> bool {
+        let weak = Arc::downgrade(self);
+        match DesktopBridge::start(move |event, _target| {
+            let Some(manager) = weak.upgrade() else {
+                return;
+            };
+            match event.as_str() {
+                "toggle" => {
+                    let _ = manager.toggle();
+                }
+                "failed" => {
+                    if let Some(queue) = lock(&manager.session).as_ref() {
+                        queue.fault("desktop");
+                    }
+                    manager.replace_dead_desktop();
+                }
+                _ => {}
+            }
+        }) {
+            Ok(bridge) => {
+                let desktop = if bridge.bar_indicator() {
+                    "Hyprland"
+                } else {
+                    "KDE"
                 };
-                match event.as_str() {
-                    "toggle" => {
-                        let _ = manager.toggle();
-                    }
-                    "failed" => {
-                        if let Some(queue) = lock(&manager.session).as_ref() {
-                            queue.fault("desktop");
-                        }
-                    }
-                    _ => {}
+                if bridge.bar_indicator() {
+                    let _ = self.bar.set(Arc::new(BarState::new(self.runtime.clone())));
+                    // Also shows text an earlier run could not insert.
+                    self.refresh_bar(None);
                 }
-            }) {
-                Ok(bridge) => {
-                    let desktop = if bridge.bar_indicator() {
-                        "Hyprland"
-                    } else {
-                        "KDE"
-                    };
-                    if bridge.bar_indicator() {
-                        let _ = manager
-                            .bar
-                            .set(Arc::new(BarState::new(manager.runtime.clone())));
-                        // Also shows text an earlier run could not insert.
-                        manager.refresh_bar(None);
-                    }
-                    *lock(&manager.desktop) = Some(bridge);
-                    log::info!("Persistent voice keyboard ready ({desktop}); mode off");
+                *lock(&self.desktop) = Some(bridge);
+                log::info!("Persistent voice keyboard ready ({desktop}); mode off");
+                true
+            }
+            Err(error) => {
+                log::warn!("Persistent voice keyboard unavailable: {error}");
+                false
+            }
+        }
+    }
+
+    /// The helper died under a running daemon (its watchdog kills one that
+    /// hangs, e.g. swapped out). A dead bridge refuses every toggle, so it is
+    /// dropped and a new helper is started. A helper that was never ready, and
+    /// the one `shutdown` took out, are not restarted.
+    fn replace_dead_desktop(self: &Arc<Self>) {
+        let dead = lock(&self.desktop).take();
+        if dead.is_none() {
+            return;
+        }
+        log::warn!("Persistent voice keyboard helper died; restarting it");
+        let manager = Arc::clone(self);
+        std::thread::spawn(move || {
+            let mut pause = HELPER_RESTART_MIN;
+            loop {
+                std::thread::sleep(pause);
+                if manager.start_desktop() {
+                    return;
                 }
-                Err(error) => log::warn!("Persistent voice keyboard unavailable: {error}"),
+                pause = (pause * 2).min(HELPER_RESTART_MAX);
             }
         });
     }
@@ -812,7 +845,9 @@ impl VoiceSessionManager {
         while self.busy.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
         }
-        if let Some(bridge) = lock(&self.desktop).clone() {
+        // Taken out first: the helper's exit must not look like a crash.
+        let bridge = lock(&self.desktop).take();
+        if let Some(bridge) = bridge {
             bridge.shutdown();
         }
     }
