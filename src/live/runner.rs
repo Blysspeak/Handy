@@ -15,7 +15,7 @@
 //! (`voice-lab/diktor-live-vram/vram_result.txt:47`).
 use crate::audio::{VoiceAudio, WavInput};
 use crate::config::Config;
-use crate::engine::{voice_language, VoiceRoute};
+use crate::engine::{load_model, voice_language, VoiceRoute};
 use crate::journal::now_ms;
 use crate::live::capture::{self, FrameQueue, SystemCapture, SystemTarget, HEALTH_POLL};
 use crate::live::delivery::{Delivery, DeliveryHandle};
@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use transcribe_cpp::{Backend, Model, ModelOptions, RunOptions, Session, StreamOptions, Task};
+use transcribe_cpp::{Backend, ModelOptions, RunOptions, Session, StreamOptions, Task};
 
 /// Segment floor: a cut never lands before this.
 pub const MIN_SEGMENT_MS: usize = 1_800;
@@ -649,7 +649,7 @@ impl TrackWorker {
     fn run_streams(&self) -> anyhow::Result<()> {
         let channel = self.channel;
         let began = Instant::now();
-        let model = Model::load_with(
+        let model = load_model(
             &self.model_path,
             &ModelOptions {
                 backend: self.backend,

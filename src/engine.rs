@@ -7,7 +7,7 @@ use crate::tiny::{is_tinyasr, TinyModel, TinyVoiceEngine};
 use crate::voice_session::state::{lock as voice_lock, VoiceCommand, VoiceQueue};
 use anyhow::Result;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -240,6 +240,15 @@ impl VoiceRoute {
     }
 }
 
+/// Load a transcribe-cpp model, one at a time per process. The Vulkan backend
+/// creates its device on first use without a lock: a second load meanwhile
+/// gets a half-built device and aborts in `vkCreateFence`.
+pub fn load_model(path: &Path, options: &ModelOptions) -> transcribe_cpp::Result<Model> {
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = voice_lock(&LOADING);
+    Model::load_with(path, options)
+}
+
 /// Register transcribe-cpp's native backends (per-ISA CPU, Vulkan) once,
 /// before the first model load; ggml diagnostics go to the `log` facade.
 pub fn init_transcribe_backend() {
@@ -361,7 +370,7 @@ impl Transcriber {
             log::info!("tinyasr model loaded in {:?}", began.elapsed());
             return Ok(Loaded::Tiny(Box::new(model)));
         }
-        let model = Model::load_with(
+        let model = load_model(
             &model_path,
             &ModelOptions {
                 backend: self.backend,
