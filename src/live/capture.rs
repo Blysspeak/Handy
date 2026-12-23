@@ -214,9 +214,12 @@ impl SystemTarget {
 }
 
 /// `pw-record` arguments for one target. The child writes to stdout, so the
-/// final `-` is mandatory.
+/// final `-` is mandatory. Without `--raw` stdout gets an AU container: a
+/// 24-byte header and big-endian samples, which read as little-endian turn
+/// silence into silence and speech into huge values that panic the resampler.
 pub fn pw_record_args(target: &SystemTarget) -> Vec<String> {
     let mut args = vec![
+        "--raw".to_string(),
         "--format".to_string(),
         "f32".to_string(),
         "--rate".to_string(),
@@ -491,6 +494,7 @@ mod tests {
         assert_eq!(
             args,
             [
+                "--raw",
                 "--format",
                 "f32",
                 "--rate",
